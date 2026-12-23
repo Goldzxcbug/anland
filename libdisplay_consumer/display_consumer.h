@@ -2,13 +2,20 @@
 #define DISPLAY_CONSUMER_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "../common/protocol.h"
 
 typedef struct display_ctx display_ctx;
 /* These functions consume ctrl_fd on both success and failure. */
 int connect_to_deamon_with_fd(display_ctx **out, int ctrl_fd);
 int connect_to_deamon_with_fd_timeout(display_ctx **out, int ctrl_fd, int timeout_ms);
+int connect_to_deamon_with_fd_timeout_capabilities(display_ctx **out, int ctrl_fd,
+                                                    int timeout_ms, uint32_t capabilities);
 int  connect_to_deamon(display_ctx **ctx, const char *socket_path);
+/* Pass 0 to retain the primary display watchdog with any producer.
+ * The regular connect functions advertise DISPLAY_CAPABILITY_IDLE_WAIT. */
+int connect_to_deamon_with_capabilities(display_ctx **ctx, const char *socket_path,
+                                         uint32_t capabilities);
 /* The caller owns all four returned peer fds. Send them once, then close them. */
 int create_display_ctx_direct(display_ctx **out, int peer_fds[DISPLAY_DIRECT_FDS]);
 /* Complete a display service request on the primary channel. The fds are borrowed. */
@@ -23,6 +30,14 @@ int  set_screen_info(display_ctx *ctx, uint32_t width, uint32_t height, uint32_t
  * the caller should re-establish the daemon connection. */
 int  push_dmabufs(display_ctx *ctx, const int *fds, const struct buf_info *infos, int count);
 int  select_dmabuf(display_ctx *ctx, int idx);
+/* Only callers explicitly offering DISPLAY_CAPABILITY_FRAME_EVENTS use this
+ * extension. Until negotiated, wait before selection as usual. Once active,
+ * the optional acquire fd is borrowed, never consumed, and may be unsignaled.
+ * Report each actual queue result before selecting another slot. All three
+ * functions belong to the same render caller as select/wait. */
+bool display_frame_events_active(const display_ctx *ctx);
+int select_dmabuf_with_fence(display_ctx *ctx, int idx, int acquire_fd);
+int display_queue_result(display_ctx *ctx, bool queued);
 /* 1 = completed (optional owned fence), 0 = no frame pending, -1 = stopped
  * or failed. A negative stop_fd disables cancellation via a separate fd. */
 int  wait_render_done(display_ctx *ctx, int stop_fd, int *fence_fd);

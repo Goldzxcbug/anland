@@ -51,6 +51,7 @@ struct consumer_pacing {
     uint64_t producer_waits;
     uint64_t surface_queued;
     uint64_t queue_failures;
+    uint64_t acquire_forwarded;
     struct pacing_sample producer_wait;
     struct pacing_sample completion_to_queue;
     struct pacing_sample acquire_fence_wait;
@@ -325,7 +326,7 @@ static void pacing_report_if_due(struct consumer_state *s, uint64_t now_ns)
          "producer_wait_us(avg/max)=%llu/%llu(n=%llu) "
          "completion_to_queue_us(avg/max)=%llu/%llu(n=%llu) "
          "acquire_fence_us(avg/max)=%llu/%llu(n=%llu) "
-         "buffer_reuse_us(avg/max)=%llu/%llu(n=%llu)",
+         "buffer_reuse_us(avg/max)=%llu/%llu(n=%llu) acquire_forwarded=%llu",
          (unsigned long long)queue_fps,
          (unsigned long long)s->pacing.surface_queued,
          (unsigned long long)s->pacing.queue_failures,
@@ -341,7 +342,8 @@ static void pacing_report_if_due(struct consumer_state *s, uint64_t now_ns)
          (unsigned long long)s->pacing.acquire_fence_wait.count,
          (unsigned long long)pacing_mean_us(&s->pacing.buffer_reuse),
          (unsigned long long)(s->pacing.buffer_reuse.worst_ns / 1000ULL),
-         (unsigned long long)s->pacing.buffer_reuse.count);
+         (unsigned long long)s->pacing.buffer_reuse.count,
+         (unsigned long long)s->pacing.acquire_forwarded);
     memset(&s->pacing, 0, sizeof(s->pacing));
     s->pacing.interval_start_ns = now_ns;
 }
@@ -1274,7 +1276,9 @@ static int do_connect(struct consumer_state *s)
     }
 
     display_ctx *ctx;
-    if (connect_to_deamon_with_fd(&ctx, ctrl_fd) < 0) {
+    if (connect_to_deamon_with_fd_timeout_capabilities(
+            &ctx, ctrl_fd, 0, DISPLAY_CAPABILITY_IDLE_WAIT |
+                              DISPLAY_CAPABILITY_FRAME_EVENTS) < 0) {
         LOGE("could not open display channel: %s", strerror(errno));
         return -1;
     }
@@ -1420,10 +1424,11 @@ static void *render_thread_func(void *arg)
             reject_display(s, 2);
             break;
         }
-        /* Emulate ANativeWindow_lock: CPU-wait the acquire fence so the buffer is
-         * already safe to write (SurfaceFlinger done reading the previous frame)
-         * before we hand it to the producer. A sync_file fd signals POLLIN. */
-        if (acqfence >= 0) {
+        /* The first selection and legacy producers still require a writable
+         * target. After negotiation keep the original fd for cancellation
+         * and send a copy of the dependency to the producer's GPU. */
+        const bool events = display_frame_events_active(s->ctx);
+        if (acqfence >= 0 && !events) {
             TracyCZoneN(zAcqFence, "acquire fence wait", 1);
             const uint64_t wait_start_ns = monotonic_now_ns();
             bool acquired = wait_for_render_fd(s, acqfence, 1000);
@@ -1436,6 +1441,7 @@ static void *render_thread_func(void *arg)
                 continue;
             }
             close(acqfence);
+            acqfence = -1;
         }
 
         int idx = -1;
@@ -1448,15 +1454,15 @@ static void *render_thread_func(void *arg)
 
         if (idx < 0) {
             if (s->active_hdr_enabled) {
-                submit_surface_buffer(s, anb, -1, false);
+                submit_surface_buffer(s, anb, acqfence, false);
                 reject_display(s, 2);
                 break;
             }
             if (s->direct_parent) {
-                submit_surface_buffer(s, anb, -1, false);
+                submit_surface_buffer(s, anb, acqfence, false);
                 break;
             }
-            queue_surface_buffer(s, anb, -1, -1, 0);
+            queue_surface_buffer(s, anb, acqfence, -1, 0);
             wait_for_render_fd(s, -1, 16);
             continue;
         }
@@ -1467,11 +1473,11 @@ static void *render_thread_func(void *arg)
         s->buffer_queued_at_ns[idx] = 0;
 
         TracyCZoneN(zSelect, "select_dmabuf", 1);
-        int sel = select_dmabuf(s->ctx, idx);
+        int sel = select_dmabuf_with_fence(s->ctx, idx, acqfence);
         TracyCZoneEnd(zSelect);
         if (sel < 0) {
             reconnect = true;
-            submit_surface_buffer(s, anb, -1, false);
+            submit_surface_buffer(s, anb, acqfence, false);
             if (s->direct_parent)
                 break;
             wait_for_render_fd(s, -1, 16);
@@ -1490,15 +1496,28 @@ static void *render_thread_func(void *arg)
             s->pacing.producer_waits++;
             pacing_add(&s->pacing.producer_wait, completion_ns - wait_start_ns);
         }
-        if (rendered < 0 || !s->running) {
-            submit_surface_buffer(s, anb, rfence, false);
+        if (rendered <= 0 || !s->running) {
+            if (rfence >= 0 && acqfence >= 0)
+                close(acqfence);
+            submit_surface_buffer(s, anb, rfence >= 0 ? rfence : acqfence, false);
             if (s->direct_parent)
                 break;
+            if (!rendered)
+                wait_for_render_fd(s, -1, 16);
+            else if (events)
+                reconnect = true; /* May have lost the render fence. Retire this pool. */
             continue;
         }
+        if (acqfence >= 0) {
+            close(acqfence);
+            s->pacing.acquire_forwarded++;
+        }
         int queue_rc = queue_surface_buffer(s, anb, rfence, idx, completion_ns);
-        if (rendered == 0)
-            wait_for_render_fd(s, -1, 16);
+        /* A successful queue is independent of the next dequeue and fence.
+         * It is not a hardware presentation timestamp. */
+        if (display_frame_events_active(s->ctx) &&
+            display_queue_result(s->ctx, queue_rc == 0) < 0)
+            reconnect = true;
         if (queue_rc != 0) {
             if (s->active_hdr_enabled) {
                 reject_display(s, 2);
@@ -1506,6 +1525,7 @@ static void *render_thread_func(void *arg)
             }
             if (s->direct_parent)
                 break;
+            reconnect = true;
         }
         TracyCFrameMark;
     }

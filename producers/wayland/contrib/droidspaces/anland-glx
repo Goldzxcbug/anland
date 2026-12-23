@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+if [ "$#" = 0 ]; then
+    echo 'Usage: anland-glx PROGRAM [ARG ...]' >&2
+    exit 2
+fi
+lib=/opt/anland-wayland/lib/kgsl-linear.so
+if [ ! -r "$lib" ]; then
+    echo "anland-glx: cannot read $lib" >&2
+    exit 1
+fi
+export LD_PRELOAD="$lib${LD_PRELOAD:+:$LD_PRELOAD}"
+exec "$@"

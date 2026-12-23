@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<protocol name="anland_text_relay_v1">
+  <interface name="anland_text_relay_v1" version="1">
+    <description summary="committed text for a nested compositor's input method">
+      This optional interface is restricted to the configured input method
+      started by a nested Wayland client. It only receives committed text
+      while that client has keyboard focus on the outer display. The input
+      method must discard events belonging to a previous input context.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="focus">
+      <description summary="report a new focus generation">
+        Change serial whenever focus enters or leaves an input context.
+        Until the first enabled focus request, no text will be delivered.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="enabled" type="uint"/>
+    </request>
+    <event name="commit_string">
+      <arg name="serial" type="uint" summary="last focus generation"/>
+      <arg name="text" type="string" summary="a complete UTF-8 fragment"/>
+    </event>
+  </interface>
+</protocol>

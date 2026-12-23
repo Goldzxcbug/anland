@@ -42,7 +42,7 @@ struct display_ctx {
     int      ctrl_fd;
     int      data_fd;
     int      buf_ready_efd;
-    int      fence_fd;        /* write end of the dedicated render-done fence channel */
+    int      fence_fd;        /* render-done and negotiated reverse frame events */
     int      shm_fd;
     int      audio_fd;        /* local end of the bidirectional audio socketpair (hello slot 4) */
     int      pending_render_fence; /* render-done fence for the in-flight frame */
@@ -52,7 +52,9 @@ struct display_ctx {
     uint32_t refresh;
     bool     fallback;
     bool     direct;
-    bool     have_screen_info, pickup_requested;
+    bool     allow_idle; /* opt-in for this consumer connection only */
+    bool     frame_events;
+    bool     have_screen_info;
     unsigned char screen_bytes[sizeof(struct ctrl_msg) + sizeof(struct screen_info)];
     size_t screen_used;
     size_t pickup_sent;
@@ -63,6 +65,7 @@ struct display_ctx {
     int      buf_count;
     // Input framing state survives partial socket reads; owned by this context.
     unsigned char *input_bytes;
+    unsigned char input_inline[sizeof(struct data_msg) + sizeof(struct InputEvent)];
     size_t input_size, input_used;
     int input_kind;
     int input_fds[64], input_fd_count;
@@ -77,11 +80,6 @@ struct display_ctx {
     void  *fallback_userdata;
 };
 
-/*
- * Release every consumer-side resource (dmabuf fds, the five picked-up fds and the
- * shm mapping), leaving the context holding only the daemon ctrl_fd. Does NOT touch
- * the fallback flag or fire the fallback callback — callers decide that. Idempotent.
- */
 static void clear_output_queue(display_ctx *ctx)
 {
     while (ctx->output_head) {
@@ -99,14 +97,25 @@ static bool has_consumer_fds(const display_ctx *ctx)
                    ctx->fence_fd >= 0 || ctx->audio_fd >= 0);
 }
 
+static void clear_input_record(display_ctx *ctx)
+{
+    if (ctx->input_bytes != ctx->input_inline)
+        free(ctx->input_bytes);
+    ctx->input_bytes = NULL;
+    ctx->input_size = ctx->input_used = 0;
+    ctx->input_kind = 0;
+}
+
+/* Keep the daemon connection. Callers own fallback state and callbacks. */
 static void release_consumer_resources(display_ctx *ctx)
 {
     clear_output_queue(ctx);
+    ctx->allow_idle = false;
+    ctx->frame_events = false;
     for (int i = 0; i < ctx->pickup.fd_count; ++i) close(ctx->pickup.fds[i]);
     for (int i = 0; i < ctx->buffers.fd_count; ++i) close(ctx->buffers.fds[i]);
     memset(&ctx->pickup, 0, sizeof(ctx->pickup));
     memset(&ctx->buffers, 0, sizeof(ctx->buffers));
-    ctx->pickup_requested = false;
     ctx->pickup_sent = 0;
     for (int i = 0; i < ctx->buf_count; i++) {
         if (ctx->dmabuf_fds[i] >= 0) {
@@ -115,8 +124,7 @@ static void release_consumer_resources(display_ctx *ctx)
         }
     }
     ctx->buf_count = 0;
-    free(ctx->input_bytes); ctx->input_bytes = NULL;
-    ctx->input_size = ctx->input_used = 0; ctx->input_kind = 0;
+    clear_input_record(ctx);
     for (int i = 0; i < ctx->input_fd_count; ++i) close(ctx->input_fds[i]);
     ctx->input_fd_count = 0;
 
@@ -125,7 +133,7 @@ static void release_consumer_resources(display_ctx *ctx)
     if (ctx->buf_ready_efd >= 0)    { close(ctx->buf_ready_efd);    ctx->buf_ready_efd = -1; }
     if (ctx->fence_fd >= 0)         { close(ctx->fence_fd);         ctx->fence_fd = -1; }
     if (ctx->audio_fd >= 0)         { close(ctx->audio_fd);         ctx->audio_fd = -1; }
-    if (ctx->pending_render_fence >= 0) { close(ctx->pending_render_fence); ctx->pending_render_fence = -1; }
+    set_render_fence(ctx, -1);
     if (ctx->shm_ptr)               { munmap((void *)ctx->shm_ptr, sizeof(uint32_t)); ctx->shm_ptr = NULL; }
     if (ctx->shm_fd >= 0)           { close(ctx->shm_fd);           ctx->shm_fd = -1; }
 }
@@ -189,7 +197,6 @@ static int pickup_fds(display_ctx *ctx)
         if (n <= 0) return -1;
         ctx->pickup_sent+=(size_t)n;
         if (ctx->pickup_sent != sizeof(request)) return 0;
-        ctx->pickup_requested=true;
     }
     int rc=handshake_read(ctx->ctrl_fd, &ctx->pickup, sizeof(struct ctrl_msg));
     if (rc != 1) return rc;
@@ -205,7 +212,6 @@ static int pickup_fds(display_ctx *ctx)
     ctx->shm_fd=ctx->pickup.fds[3];
     ctx->audio_fd=ctx->pickup.fds[4];
     ctx->pickup.fd_count=0;
-    ctx->pickup_requested=false;
     ctx->shm_ptr=mmap(NULL,sizeof(uint32_t),PROT_READ,MAP_SHARED,ctx->shm_fd,0);
     if (ctx->shm_ptr == MAP_FAILED) { ctx->shm_ptr=NULL; return -1; }
     return 1;
@@ -416,55 +422,73 @@ void set_render_fence(display_ctx *ctx, int fence_fd)
     ctx->pending_render_fence = fence_fd;
 }
 
-int trigger_refresh(display_ctx *ctx)
+static bool consumer_tag(display_ctx *ctx, int word, uint32_t tag)
 {
-    if (ctx->fallback) {
-        if (ctx->pending_render_fence >= 0) {
-            close(ctx->pending_render_fence);
-            ctx->pending_render_fence = -1;
-        }
-        return 0;
-    }
+    if (!ctx || ctx->fallback || ctx->direct || ctx->shm_fd < 0)
+        return false;
+    uint32_t cap;
+    ssize_t n;
+    do {
+        n = pread(ctx->shm_fd, &cap, sizeof(cap), word * sizeof(uint32_t));
+    } while (n < 0 && errno == EINTR);
+    return n == sizeof(cap) && cap == tag;
+}
 
-    /* Send exactly one render-done message per frame on the dedicated fence channel
-     * (producer->consumer). The message itself is the "frame rendered" signal -- no
-     * separate eventfd, no cross-channel ordering. The render fence rides as
-     * SCM_RIGHTS ancillary data when we have one; otherwise a bare byte is sent so
-     * the consumer's per-frame recv always has exactly one message (it then queues
-     * with -1). The consumer hands the fence to queueBuffer -> SurfaceFlinger waits
-     * GPU-side. NON-BLOCKING: this runs on kwin's main thread, which must never block
-     * on our socket. In lockstep the consumer always drains, so the one-message
-     * buffer never fills; a momentary miss self-heals via the consumer's 5s
-     * poll->fallback rather than freezing the compositor. data_fd's reverse direction
-     * is intentionally left unused (reserved for future extension). */
-    char b = 0;
-    struct iovec iov = { .iov_base = &b, .iov_len = 1 };
-    union {
-        char buf[CMSG_SPACE(sizeof(int))];
-        struct cmsghdr align;
-    } cmsg;
-    struct msghdr msg = {
-        .msg_iov = &iov,
-        .msg_iovlen = 1,
-    };
-    if (ctx->pending_render_fence >= 0) {
-        msg.msg_control = cmsg.buf;
-        msg.msg_controllen = sizeof(cmsg.buf);
-        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &ctx->pending_render_fence, sizeof(int));
-    }
-    const ssize_t sent = sendmsg(ctx->fence_fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (sent != (ssize_t)iov.iov_len) {
-        enter_fallback(ctx);
+bool enable_idle_frames(display_ctx *ctx)
+{
+    return ctx && (ctx->allow_idle = consumer_tag(ctx, 1, DISPLAY_IDLE_CAPABILITY));
+}
+
+int enable_frame_events(display_ctx *ctx)
+{
+    if (!consumer_tag(ctx, 2, DISPLAY_FRAME_EVENTS_CAPABILITY))
+        return -1;
+    ctx->frame_events = true;
+    return ctx->fence_fd;
+}
+
+int read_frame_event(display_ctx *ctx, int *event, int *acquire_fd)
+{
+    if (acquire_fd)
+        *acquire_fd = -1;
+    if (!ctx || !ctx->frame_events || !event || !acquire_fd || event == acquire_fd) {
+        errno = EINVAL;
         return -1;
     }
-    if (ctx->pending_render_fence >= 0) {
-        close(ctx->pending_render_fence);
-        ctx->pending_render_fence = -1;
+    uint8_t byte;
+    int rc = recv_fence_event(ctx->fence_fd, &byte, acquire_fd);
+    if (rc != 1)
+        return rc;
+    if (!!(byte & DISPLAY_EVENT_ACQUIRE) == (*acquire_fd >= 0)) {
+        *event = byte & ~DISPLAY_EVENT_ACQUIRE;
+        if (*event == DISPLAY_EVENT_QUEUED || *event == DISPLAY_EVENT_DROPPED) {
+            if (*acquire_fd < 0)
+                return 1;
+        } else if (*event < ctx->buf_count && *event == get_selected_idx_raw(ctx)) {
+            return 1;
+        }
     }
+    if (*acquire_fd >= 0)
+        close(*acquire_fd);
+    *acquire_fd = -1;
+    errno = EPROTO;
+    return -1;
+}
+
+int trigger_refresh(display_ctx *ctx)
+{
+    /* Each completion is one byte and an optional render fence. Retire a
+     * failed channel so a consumer waiting without a timeout wakes up. */
+    if (!ctx->fallback) {
+        uint8_t event = ctx->allow_idle ? DISPLAY_FRAME_ALLOW_IDLE : 0;
+        if (ctx->frame_events)
+            event = ctx->allow_idle ? DISPLAY_FRAME_EVENTS_IDLE : DISPLAY_FRAME_EVENTS;
+        if (send_fence_event(ctx->fence_fd, event, ctx->pending_render_fence) < 0) {
+            enter_fallback(ctx);
+            return -1;
+        }
+    }
+    set_render_fence(ctx, -1);
     return 0;
 }
 
@@ -480,10 +504,10 @@ static int64_t monotonic_ms(void)
  * than ever parsing leftover payload as an event. Callers serialize the context. */
 static int input_step(display_ctx *ctx, void *out, size_t size, int kind, int timeout_ms)
 {
-    if (ctx->fallback) return 0;
     if (!ctx->input_bytes) {
         if (!size || size > 1024u * 1024u) { enter_fallback(ctx); return -1; }
-        ctx->input_bytes = malloc(size);
+        ctx->input_bytes = size <= sizeof(ctx->input_inline)
+            ? ctx->input_inline : malloc(size);
         if (!ctx->input_bytes) { enter_fallback(ctx); return -1; }
         ctx->input_size = size; ctx->input_used = 0; ctx->input_kind = kind;
         ctx->input_deadline = kind == 1 ? 0 : monotonic_ms()+5000;
@@ -491,16 +515,18 @@ static int input_step(display_ctx *ctx, void *out, size_t size, int kind, int ti
     }
     if (ctx->input_size != size || ctx->input_kind != kind ||
         (ctx->input_deadline && monotonic_ms() >= ctx->input_deadline)) { enter_fallback(ctx); return -1; }
-    struct pollfd pfd = { .fd=ctx->data_fd, .events=POLLIN };
-    // Never extend the frame's absolute deadline, even for timeout=-1.
-    int remaining = ctx->input_deadline ? (int)(ctx->input_deadline - monotonic_ms()) : 5000;
-    int wait = timeout_ms < 0 || timeout_ms > remaining ? remaining : timeout_ms;
-    int ready = poll(&pfd, 1, wait);
-    if (ready < 0) {
-        if (errno == EINTR) return 0;
-        enter_fallback(ctx); return -1;
+    if (timeout_ms != 0) {
+        struct pollfd pfd = { .fd=ctx->data_fd, .events=POLLIN };
+        // input_read has already bounded the caller's timeout.
+        int remaining = ctx->input_deadline ? (int)(ctx->input_deadline - monotonic_ms()) : 5000;
+        int wait = timeout_ms > remaining ? remaining : timeout_ms;
+        int ready = poll(&pfd, 1, wait > 0 ? wait : 0);
+        if (ready < 0) {
+            if (errno == EINTR) return 0;
+            enter_fallback(ctx); return -1;
+        }
+        if (!ready) return 0;
     }
-    if (!ready) return 0;
     for (int budget = 0; budget < 16 && ctx->input_used < size; ++budget) {
         ssize_t n;
         if (kind == 3) {
@@ -535,20 +561,20 @@ static int input_step(display_ctx *ctx, void *out, size_t size, int kind, int ti
     }
     if (ctx->input_used != size) return 0;
     memcpy(out, ctx->input_bytes, size);
-    free(ctx->input_bytes); ctx->input_bytes=NULL;
-    ctx->input_size=ctx->input_used=0; ctx->input_kind=0;
+    clear_input_record(ctx);
     return 1;
 }
 
 static int input_read(display_ctx *ctx, void *out, size_t size, int kind, int timeout_ms)
 {
     if (ctx->fallback) return 0;
+    if (timeout_ms == 0) return input_step(ctx,out,size,kind,0);
     int64_t deadline=monotonic_ms()+(timeout_ms < 0 ? 5000 : timeout_ms);
     do {
-        int remaining=timeout_ms == 0 ? 0 : (int)(deadline-monotonic_ms());
+        int remaining=(int)(deadline-monotonic_ms());
         if (remaining < 0) remaining=0;
         int rc=input_step(ctx,out,size,kind,remaining);
-        if (rc != 0 || timeout_ms == 0) return rc;
+        if (rc != 0) return rc;
         if (monotonic_ms() >= deadline) {
             if (ctx->input_used) { enter_fallback(ctx); return -1; }
             return 0;
@@ -882,6 +908,24 @@ consumer_failure: {
 int get_data_fd(display_ctx *ctx)
 {
     return ctx->data_fd;
+}
+
+int get_daemon_fd(const display_ctx *ctx)
+{
+    return ctx ? ctx->ctrl_fd : -1;
+}
+
+int get_connect_fd(const display_ctx *ctx, bool *writable)
+{
+    if (writable)
+        *writable = false;
+    if (!ctx || !ctx->fallback)
+        return -1;
+    if (ctx->data_fd >= 0)
+        return ctx->data_fd;
+    if (writable)
+        *writable = ctx->have_screen_info && ctx->pickup_sent < sizeof(struct ctrl_msg);
+    return ctx->ctrl_fd;
 }
 
 int get_direct_fence_fd(display_ctx *ctx)

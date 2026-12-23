@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,7 @@ struct session {
     int control;
     int peers[5];
     int dmabuf;
+    int slots;
 };
 
 static int64_t now_ms(void)
@@ -52,22 +54,36 @@ static void receive_hello(struct session *session)
     int count;
     CHECK(recv_fds(session->control, &hello, sizeof(hello), session->peers, 5, &count)
           == (int)sizeof(hello));
-    CHECK(hello.type == CTRL_MSG_CONSUMER_HELLO && count == 5);
+    CHECK(hello.type == CTRL_MSG_CONSUMER_HELLO && hello.size == 0 && count == 5);
 }
 
-static struct session open_session(void)
+static struct session open_session_with_caps(uint32_t caps, int slots)
 {
-    struct session session;
+    struct session session = { .slots = slots };
     int control[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, control) == 0);
-    CHECK(connect_to_deamon_with_fd_timeout(&session.ctx, control[0], 100) == 0);
+    if (caps == DISPLAY_CAPABILITY_IDLE_WAIT)
+        CHECK(connect_to_deamon_with_fd_timeout(&session.ctx, control[0], 100) == 0);
+    else
+        CHECK(connect_to_deamon_with_fd_timeout_capabilities(&session.ctx, control[0], 100, caps) == 0);
     session.control = control[1];
     receive_hello(&session);
     session.dmabuf = dup(session.peers[3]);
     CHECK(session.dmabuf >= 0);
-    struct buf_info info = { .width = 640, .height = 480 };
-    CHECK(push_dmabufs(session.ctx, &session.dmabuf, &info, 1) == 0);
+    CHECK(slots > 0 && slots <= MAX_BUFS);
+    int fds[MAX_BUFS];
+    struct buf_info infos[MAX_BUFS];
+    for (int i = 0; i < slots; ++i) {
+        fds[i] = session.dmabuf;
+        infos[i] = (struct buf_info){ .width = 640, .height = 480 };
+    }
+    CHECK(push_dmabufs(session.ctx, fds, infos, slots) == 0);
     return session;
+}
+
+static struct session open_session(void)
+{
+    return open_session_with_caps(DISPLAY_CAPABILITY_IDLE_WAIT, 1);
 }
 
 static void close_peers(struct session *session)
@@ -133,14 +149,17 @@ static void check_control_writes(void)
 static void check_buffer_registration(struct session *session, uint32_t width, uint32_t height)
 {
     struct data_msg buffers;
-    int dma = -1, received;
-    CHECK(recv_fds(session->peers[2], &buffers, sizeof(buffers), &dma, 1, &received)
+    int dma[MAX_BUFS], received;
+    CHECK(recv_fds(session->peers[2], &buffers, sizeof(buffers), dma, MAX_BUFS, &received)
           == (int)sizeof(buffers));
-    CHECK(buffers.type == DATA_MSG_BUFS_READY && received == 1);
-    struct buf_info info;
-    CHECK(recv_all(session->peers[2], &info, sizeof(info)) == 0);
-    CHECK(info.width == width && info.height == height);
-    close(dma);
+    CHECK(buffers.type == DATA_MSG_BUFS_READY && received == session->slots);
+    CHECK(buffers.size == sizeof(struct buf_info) * (size_t)received);
+    for (int i = 0; i < received; ++i) {
+        struct buf_info info;
+        CHECK(recv_all(session->peers[2], &info, sizeof(info)) == 0);
+        CHECK(info.width == width && info.height == height);
+        close(dma[i]);
+    }
 }
 
 static void select_frame(struct session *session)
@@ -155,6 +174,251 @@ static void select_frame(struct session *session)
     CHECK(select_dmabuf(session->ctx, 0) == 0);
 
     check_buffer_registration(session, 640, 480);
+}
+
+/* Act as the producer on the five descriptors received in HELLO. */
+static void check_selection(struct session *session, uint32_t caps, uint32_t index)
+{
+    uint32_t words[4];
+    size_t count = caps & DISPLAY_CAPABILITY_FRAME_EVENTS ? 3 :
+                   caps & DISPLAY_CAPABILITY_IDLE_WAIT ? 2 : 1;
+    CHECK(pread(session->peers[3], words, sizeof(words), 0) == (ssize_t)(count * sizeof(*words)));
+    CHECK(words[0] == index);
+    if (count >= 2)
+        CHECK(words[1] == (caps & DISPLAY_CAPABILITY_IDLE_WAIT ? DISPLAY_IDLE_CAPABILITY : 0));
+    if (count == 3)
+        CHECK(words[2] == DISPLAY_FRAME_EVENTS_CAPABILITY);
+}
+
+static void check_no_signal(struct session *session)
+{
+    struct pollfd fds[] = {
+        { .fd = session->peers[0], .events = POLLIN },
+        { .fd = session->peers[1], .events = POLLIN },
+    };
+    CHECK(poll(fds, 2, 0) == 0);
+}
+
+static void check_eventfd_selection(struct session *session)
+{
+    eventfd_t value;
+    CHECK(eventfd_read(session->peers[0], &value) == 0 && value == 1);
+    check_no_signal(session);
+}
+
+/* Start unsignaled so a synchronous fence wait would stall the test. Writing
+ * through the original verifies both descriptor identity and borrowed ownership. */
+static void check_fence(int original, int copy)
+{
+    CHECK(copy >= 0 && copy != original && fcntl(copy, F_GETFD) == FD_CLOEXEC);
+    eventfd_t value;
+    CHECK(eventfd_read(copy, &value) == -1 && errno == EAGAIN);
+    CHECK(eventfd_write(original, 17) == 0);
+    CHECK(eventfd_read(copy, &value) == 0 && value == 17);
+    close(copy);
+}
+
+static void complete_frame(struct session *session, uint8_t byte, int source)
+{
+    CHECK(send_fds(session->peers[1], &byte, 1, &source, source >= 0) == 0);
+    int fence;
+    CHECK(wait_render_done(session->ctx, -1, &fence) == 1);
+    if (source >= 0)
+        check_fence(source, fence);
+    else
+        CHECK(fence == -1);
+}
+
+static void check_frame_event(struct session *session, uint8_t expected, int source)
+{
+    struct pollfd peer = { .fd = session->peers[1], .events = POLLIN };
+    CHECK(poll(&peer, 1, 0) == 1 && peer.revents == POLLIN);
+    uint8_t byte;
+    int fds[2], count;
+    CHECK(recv_fds(peer.fd, &byte, 1, fds, 2, &count) == 1);
+    CHECK(byte == expected && count == (source >= 0));
+    if (count)
+        check_fence(source, fds[0]);
+}
+
+static void check_legacy_frame_events(void)
+{
+    const uint32_t caps = DISPLAY_CAPABILITY_IDLE_WAIT | DISPLAY_CAPABILITY_FRAME_EVENTS;
+    struct session session = open_session_with_caps(caps, 2);
+    select_frame(&session);
+    check_eventfd_selection(&session);
+    int acquire = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(acquire >= 0);
+    /* An older producer can use the idle tag or ignore all extension words. */
+    const uint8_t replies[] = { 0, DISPLAY_FRAME_ALLOW_IDLE };
+    for (size_t i = 0; i < sizeof(replies); ++i) {
+        complete_frame(&session, replies[i], -1);
+        CHECK(!display_frame_events_active(session.ctx));
+        CHECK(display_queue_result(session.ctx, true) == -1 && errno == EINVAL);
+        CHECK(select_dmabuf_with_fence(session.ctx, 1, acquire) == -1 && errno == EINVAL);
+        CHECK(fcntl(acquire, F_GETFD) == FD_CLOEXEC);
+        CHECK(select_dmabuf(session.ctx, 1) == 0);
+        check_selection(&session, caps, 1);
+        check_eventfd_selection(&session);
+    }
+    close(acquire);
+    close_session(&session);
+
+    /* A producer byte alone cannot turn on reverse writes. */
+    const uint32_t legacy[] = { 0, DISPLAY_CAPABILITY_IDLE_WAIT };
+    for (size_t i = 0; i < sizeof(legacy) / sizeof(*legacy); ++i) {
+        session = open_session_with_caps(legacy[i], 1);
+        select_frame(&session);
+        check_selection(&session, legacy[i], 0);
+        check_eventfd_selection(&session);
+        complete_frame(&session, DISPLAY_FRAME_EVENTS_IDLE, -1);
+        CHECK(!display_frame_events_active(session.ctx));
+        CHECK(select_dmabuf(session.ctx, 0) == 0);
+        check_eventfd_selection(&session);
+        close_session(&session);
+    }
+}
+
+static void check_frame_events(void)
+{
+    const uint32_t caps = DISPLAY_CAPABILITY_IDLE_WAIT | DISPLAY_CAPABILITY_FRAME_EVENTS;
+    struct session session = open_session_with_caps(caps, 2);
+    int render = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int acquire = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(render >= 0 && acquire >= 0);
+    select_frame(&session);
+    check_selection(&session, caps, 0);
+    check_eventfd_selection(&session);
+    CHECK(!display_frame_events_active(session.ctx));
+    complete_frame(&session, DISPLAY_FRAME_EVENTS_IDLE, render);
+    CHECK(display_frame_events_active(session.ctx));
+
+    /* The result belongs to the completed frame, even across an empty wait. */
+    int fence;
+    CHECK(wait_render_done(session.ctx, -1, &fence) == 0 && fence == -1);
+    CHECK(select_dmabuf(session.ctx, 1) == -1 && errno == EBUSY);
+    CHECK(select_dmabuf_with_fence(session.ctx, 1, acquire) == -1 && errno == EBUSY);
+    check_selection(&session, caps, 0);
+    check_no_signal(&session);
+    CHECK(display_queue_result(session.ctx, true) == 0);
+    CHECK(display_queue_result(session.ctx, false) == -1 && errno == EINVAL);
+    CHECK(select_dmabuf_with_fence(session.ctx, 1, acquire) == 0);
+    CHECK(select_dmabuf(session.ctx, 0) == -1 && errno == EBUSY);
+    CHECK(display_queue_result(session.ctx, true) == -1 && errno == EINVAL);
+    check_selection(&session, caps, 1);
+    check_frame_event(&session, DISPLAY_EVENT_QUEUED, -1);
+    check_frame_event(&session, DISPLAY_EVENT_ACQUIRE | 1, acquire);
+    check_no_signal(&session);
+
+    complete_frame(&session, DISPLAY_FRAME_EVENTS, -1);
+    CHECK(display_queue_result(session.ctx, false) == 0);
+    CHECK(select_dmabuf(session.ctx, 0) == 0);
+    check_selection(&session, caps, 0);
+    check_frame_event(&session, DISPLAY_EVENT_DROPPED, -1);
+    check_frame_event(&session, 0, -1);
+    check_no_signal(&session);
+
+    /* A disconnected data peer must also break an indefinite frame wait. */
+    complete_frame(&session, DISPLAY_FRAME_EVENTS_IDLE, -1);
+    CHECK(display_queue_result(session.ctx, true) == 0);
+    CHECK(select_dmabuf(session.ctx, 1) == 0);
+    CHECK(shutdown(session.peers[2], SHUT_RDWR) == 0);
+    int64_t start = now_ms();
+    CHECK(wait_render_done(session.ctx, -1, &fence) == -1 && fence == -1);
+    CHECK(now_ms() - start < 1000 && !display_frame_events_active(session.ctx));
+    close(acquire);
+    close(render);
+    close_session(&session);
+}
+
+static void restart_frame_channel(struct session *session)
+{
+    CHECK(!display_frame_events_active(session->ctx));
+    close_peers(session);
+    CHECK(select_dmabuf(session->ctx, 0) == 0);
+    receive_hello(session);
+    select_frame(session);
+    CHECK(!display_frame_events_active(session->ctx));
+    CHECK(display_queue_result(session->ctx, false) == -1 && errno == EINVAL);
+    check_selection(session, DISPLAY_CAPABILITY_FRAME_EVENTS, 0);
+    check_eventfd_selection(session);
+}
+
+static void check_frame_event_reconnect(void)
+{
+    /* Offer frame events independently of idle support. Keep the same control
+     * connection while producers come and go at different protocol stages. */
+    struct session session = open_session_with_caps(DISPLAY_CAPABILITY_FRAME_EVENTS, 1);
+    int source = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(source >= 0);
+    select_frame(&session);
+    check_eventfd_selection(&session);
+    unsigned open_fds = count_fds();
+
+    /* Losing the data channel with an outstanding queue result must clear it. */
+    complete_frame(&session, DISPLAY_FRAME_EVENTS, -1);
+    CHECK(display_frame_events_active(session.ctx));
+    CHECK(shutdown(session.peers[2], SHUT_RDWR) == 0);
+    struct OutputEvent event;
+    CHECK(poll_output_event(session.ctx, &event, 100) == -1);
+    restart_frame_channel(&session);
+
+    /* Either failed reverse write retires the channel. */
+    complete_frame(&session, DISPLAY_FRAME_EVENTS, -1);
+    CHECK(shutdown(session.peers[1], SHUT_RDWR) == 0);
+    CHECK(display_queue_result(session.ctx, true) == -1);
+    restart_frame_channel(&session);
+    complete_frame(&session, DISPLAY_FRAME_EVENTS, -1);
+    CHECK(display_queue_result(session.ctx, true) == 0);
+    check_frame_event(&session, DISPLAY_EVENT_QUEUED, -1);
+    CHECK(shutdown(session.peers[1], SHUT_RDWR) == 0);
+    CHECK(select_dmabuf_with_fence(session.ctx, 0, source) == -1);
+    CHECK(fcntl(source, F_GETFD) == FD_CLOEXEC);
+    restart_frame_channel(&session);
+
+    /* A legacy completion on a negotiated channel is invalid. Discard its
+     * fence, then accept a legacy producer on the next fresh channel. */
+    complete_frame(&session, DISPLAY_FRAME_EVENTS, -1);
+    CHECK(display_queue_result(session.ctx, false) == 0);
+    CHECK(select_dmabuf(session.ctx, 0) == 0);
+    check_frame_event(&session, DISPLAY_EVENT_DROPPED, -1);
+    check_frame_event(&session, 0, -1);
+    CHECK(send_fds(session.peers[1], "\0", 1, &source, 1) == 0);
+    int fence;
+    CHECK(wait_render_done(session.ctx, -1, &fence) == -1 && errno == EPROTO && fence == -1);
+    restart_frame_channel(&session);
+    CHECK(count_fds() == open_fds);
+    /* An extra descriptor can hide in CMSG padding or truncate the payload.
+     * Neither case can be accepted as a successfully rendered frame. */
+    const int surplus[] = { source, source, source, source };
+    const uint8_t done = DISPLAY_FRAME_EVENTS;
+    for (int count = 2; count <= 4; count += 2) {
+        CHECK(send_fds(session.peers[1], &done, 1, surplus, count) == 0);
+        CHECK(wait_render_done(session.ctx, -1, &fence) == -1 && errno == EPROTO && fence == -1);
+        restart_frame_channel(&session);
+        CHECK(count_fds() == open_fds);
+    }
+    complete_frame(&session, 0, -1);
+    CHECK(!display_frame_events_active(session.ctx));
+    CHECK(select_dmabuf(session.ctx, 0) == 0);
+    check_eventfd_selection(&session);
+    close(source);
+    close_session(&session);
+}
+
+static void check_frame_event_interrupt(void)
+{
+    struct session session = open_session_with_caps(DISPLAY_CAPABILITY_FRAME_EVENTS, 1);
+    select_frame(&session);
+    complete_frame(&session, DISPLAY_FRAME_EVENTS, -1);
+    CHECK(display_frame_events_active(session.ctx));
+    interrupt_display(session.ctx);
+    CHECK(!display_frame_events_active(session.ctx));
+    CHECK(display_queue_result(session.ctx, true) == -1 && errno == ENOTCONN);
+    CHECK(select_dmabuf(session.ctx, 0) == -1);
+    uint8_t reply;
+    CHECK(recv(session.peers[1], &reply, 1, MSG_DONTWAIT) == 0);
+    close_session(&session);
 }
 
 static void check_active_buffer_registration(void)
@@ -381,6 +645,10 @@ int main(void)
     check_control_writes();
     check_active_buffer_registration();
     check_frames_and_stop();
+    check_legacy_frame_events();
+    check_frame_events();
+    check_frame_event_reconnect();
+    check_frame_event_interrupt();
     check_output_timeout_keeps_channel();
     check_interrupt();
     check_stop_fd_wakeup();

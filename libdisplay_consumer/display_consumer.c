@@ -38,6 +38,9 @@ struct display_ctx {
     atomic_int state;
     uint64_t generation;
     bool buffer_pending;
+    uint32_t capabilities; /* advertised when opening this channel */
+    bool allow_idle;      /* render caller only, reset on reconnect */
+    bool frame_events, queue_pending;
     /* Render caller only: a rebuild already told the caller its channel died,
      * so a second report of the same loss must not reach fallback_cb. Reset
      * once a channel is active again. */
@@ -98,8 +101,18 @@ static void close_channel(display_ctx *ctx)
 
 static int create_shm(display_ctx *ctx)
 {
+    ctx->allow_idle = false;
+    ctx->frame_events = ctx->queue_pending = false;
+    const uint32_t words[] = {
+        0,
+        ctx->capabilities & DISPLAY_CAPABILITY_IDLE_WAIT ? DISPLAY_IDLE_CAPABILITY : 0,
+        DISPLAY_FRAME_EVENTS_CAPABILITY,
+    };
+    const size_t size = ctx->capabilities & DISPLAY_CAPABILITY_FRAME_EVENTS ? sizeof(words)
+                      : ctx->capabilities & DISPLAY_CAPABILITY_IDLE_WAIT ? 2 * sizeof(uint32_t)
+                      : sizeof(uint32_t);
     ctx->shm_fd = memfd_create("buf_select", MFD_CLOEXEC);
-    if (ctx->shm_fd < 0 || ftruncate(ctx->shm_fd, sizeof(uint32_t)) < 0)
+    if (ctx->shm_fd < 0 || pwrite(ctx->shm_fd, words, size, 0) != (ssize_t)size)
         return -1;
     void *ptr = mmap(NULL, sizeof(uint32_t), PROT_READ | PROT_WRITE,
                      MAP_SHARED, ctx->shm_fd, 0);
@@ -216,7 +229,7 @@ out:
     return result;
 }
 
-static display_ctx *allocate_ctx(int ctrl_fd, int timeout_ms)
+static display_ctx *allocate_ctx(int ctrl_fd, int timeout_ms, uint32_t capabilities)
 {
     display_ctx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) {
@@ -233,6 +246,7 @@ static display_ctx *allocate_ctx(int ctrl_fd, int timeout_ms)
     ctx->ctrl_fd = ctrl_fd;
     ctx->data_fd = ctx->fence_fd = ctx->audio_fd = ctx->buf_ready_efd = ctx->shm_fd = -1;
     ctx->send_timeout_ms = timeout_ms > 0 ? timeout_ms : 250;
+    ctx->capabilities = capabilities;
     return ctx;
 }
 
@@ -248,7 +262,7 @@ int create_display_ctx_direct(display_ctx **out, int peer_fds[DISPLAY_DIRECT_FDS
         errno = EINVAL;
         return -1;
     }
-    display_ctx *ctx = allocate_ctx(-1, 0);
+    display_ctx *ctx = allocate_ctx(-1, 0, 0);
     if (!ctx)
         return -1;
     if (open_data_channel(ctx, &peer_fds[1], &peer_fds[2]) == 0 &&
@@ -269,12 +283,13 @@ int create_display_ctx_direct(display_ctx **out, int peer_fds[DISPLAY_DIRECT_FDS
     return -1;
 }
 
-int connect_to_deamon_with_fd_timeout(display_ctx **out, int ctrl_fd, int timeout_ms)
+int connect_to_deamon_with_fd_timeout_capabilities(
+    display_ctx **out, int ctrl_fd, int timeout_ms, uint32_t capabilities)
 {
     *out = NULL;
     if (ctrl_fd < 0)
         return -1;
-    display_ctx *ctx = allocate_ctx(ctrl_fd, timeout_ms);
+    display_ctx *ctx = allocate_ctx(ctrl_fd, timeout_ms, capabilities);
     if (!ctx)
         return -1;
     if (open_channel(ctx) < 0) {
@@ -288,6 +303,12 @@ int connect_to_deamon_with_fd_timeout(display_ctx **out, int ctrl_fd, int timeou
     return 0;
 }
 
+int connect_to_deamon_with_fd_timeout(display_ctx **out, int ctrl_fd, int timeout_ms)
+{
+    return connect_to_deamon_with_fd_timeout_capabilities(
+        out, ctrl_fd, timeout_ms, DISPLAY_CAPABILITY_IDLE_WAIT);
+}
+
 int connect_to_deamon_with_fd(display_ctx **out, int ctrl_fd)
 {
     return connect_to_deamon_with_fd_timeout(out, ctrl_fd, 0);
@@ -296,6 +317,13 @@ int connect_to_deamon_with_fd(display_ctx **out, int ctrl_fd)
 int connect_to_deamon(display_ctx **out, const char *socket_path)
 {
     return connect_to_deamon_with_fd(out, try_connect_unix(socket_path));
+}
+
+int connect_to_deamon_with_capabilities(display_ctx **out, const char *socket_path,
+                                         uint32_t capabilities)
+{
+    return connect_to_deamon_with_fd_timeout_capabilities(
+        out, try_connect_unix(socket_path), 0, capabilities);
 }
 
 void interrupt_display(display_ctx *ctx)
@@ -474,22 +502,57 @@ static int prepare_channel(display_ctx *ctx)
     return activated ? 1 : -1;
 }
 
-int select_dmabuf(display_ctx *ctx, int idx)
+bool display_frame_events_active(const display_ctx *ctx)
+{
+    return ctx && ctx->state == ACTIVE && ctx->frame_events;
+}
+
+int display_queue_result(display_ctx *ctx, bool queued)
+{
+    if (!ctx || !ctx->queue_pending) {
+        errno = EINVAL;
+        return -1;
+    }
+    ctx->queue_pending = false;
+    if (!display_frame_events_active(ctx)) {
+        errno = ENOTCONN;
+        return -1;
+    }
+    uint8_t event = queued ? DISPLAY_EVENT_QUEUED : DISPLAY_EVENT_DROPPED;
+    if (send_fence_event(ctx->fence_fd, event, -1) < 0) {
+        mark_lost(ctx, ctx->generation);
+        return -1;
+    }
+    return 0;
+}
+
+int select_dmabuf_with_fence(display_ctx *ctx, int idx, int acquire_fd)
 {
     int ready = prepare_channel(ctx);
     if (ready <= 0)
         return ready;
-    if (idx < 0 || idx >= ctx->stored_count)
+    if (idx < 0 || idx >= ctx->stored_count || (acquire_fd >= 0 && !ctx->frame_events)) {
+        errno = EINVAL;
         return -1;
+    }
+    if (ctx->frame_events && (ctx->queue_pending || ctx->buffer_pending)) {
+        errno = EBUSY;
+        return -1;
+    }
 
     pthread_mutex_lock(&ctx->state_lock);
     int result = 0;
     int saved_errno = 0;
     if (ctx->state == ACTIVE) {
         *ctx->shm_ptr = (uint32_t)idx;
-        do {
-            result = eventfd_write(ctx->buf_ready_efd, 1);
-        } while (result < 0 && errno == EINTR);
+        if (ctx->frame_events) {
+            uint8_t event = (uint8_t)idx | (acquire_fd >= 0 ? DISPLAY_EVENT_ACQUIRE : 0);
+            result = send_fence_event(ctx->fence_fd, event, acquire_fd);
+        } else {
+            do {
+                result = eventfd_write(ctx->buf_ready_efd, 1);
+            } while (result < 0 && errno == EINTR);
+        }
         if (result < 0)
             saved_errno = errno;
         ctx->buffer_pending = result == 0;
@@ -498,9 +561,17 @@ int select_dmabuf(display_ctx *ctx, int idx)
         saved_errno = ENOTCONN;
     }
     pthread_mutex_unlock(&ctx->state_lock);
-    if (result < 0)
+    if (result < 0) {
+        if (ctx->frame_events)
+            mark_lost(ctx, ctx->generation);
         errno = saved_errno;
+    }
     return result;
+}
+
+int select_dmabuf(display_ctx *ctx, int idx)
+{
+    return select_dmabuf_with_fence(ctx, idx, -1);
 }
 
 /* select_dmabuf() publishes buffer_pending under state_lock; clear it the same
@@ -528,15 +599,16 @@ int wait_render_done(display_ctx *ctx, int stop_fd, int *fence_fd)
 
     /* select/wait share one render caller, which keeps these fds open even
      * when other threads shut the channel down. */
+    bool idle = ctx->ctrl_fd < 0 || ctx->allow_idle;
     struct pollfd fds[] = {
-        { .fd = ctx->fence_fd, .events = POLLIN },
+        { .fd = ctx->fence_fd, .events = POLLIN | POLLRDHUP },
         { .fd = stop_fd, .events = POLLIN },
-        { .fd = ctx->ctrl_fd },
-        { .fd = ctx->ctrl_fd < 0 ? ctx->data_fd : -1, .events = POLLRDHUP },
+        { .fd = ctx->ctrl_fd, .events = POLLRDHUP },
+        { .fd = idle ? ctx->data_fd : -1, .events = POLLRDHUP },
     };
-    /* An idle extended output can hold a target until the next repaint.
-     * Its data/fence sockets and the stop fd report teardown explicitly. */
-    int64_t deadline = ctx->ctrl_fd < 0 ? -1 : now_ms() + 5000;
+    /* An extended output or an opted-in primary can hold a target until the
+     * next repaint. All peer sockets and the stop fd report teardown. */
+    int64_t deadline = idle ? -1 : now_ms() + 5000;
     int result = poll_until(fds, sizeof(fds) / sizeof(fds[0]), deadline);
     if (ctx->state == STOPPED || fds[1].revents) {
         /* The frame will never complete; drop it so the next call does not
@@ -546,11 +618,20 @@ int wait_render_done(display_ctx *ctx, int stop_fd, int *fence_fd)
     }
 
     clear_buffer_pending(ctx);
+    uint8_t byte;
     int received;
-    char byte;
-    if (result <= 0 || fds[2].revents || fds[3].revents || !(fds[0].revents & POLLIN) ||
-        recv_fds(ctx->fence_fd, &byte, sizeof(byte), fence_fd, 1, &received) < 0) {
+    if (result <= 0 || fds[2].revents || fds[3].revents || !(fds[0].revents & POLLIN)) {
         mark_lost(ctx, ctx->generation);
+        return -1;
+    }
+    /* Preserve the original permissive receive path for legacy consumers. */
+    int rc = ctx->capabilities & DISPLAY_CAPABILITY_FRAME_EVENTS
+           ? recv_fence_event(ctx->fence_fd, &byte, fence_fd)
+           : recv_fds(ctx->fence_fd, &byte, sizeof(byte), fence_fd, 1, &received);
+    if (rc != 1) {
+        int error = rc ? errno : EPROTO;
+        mark_lost(ctx, ctx->generation);
+        errno = error;
         return -1;
     }
     if (ctx->state != ACTIVE) {
@@ -559,6 +640,20 @@ int wait_render_done(display_ctx *ctx, int stop_fd, int *fence_fd)
         *fence_fd = -1;
         return -1;
     }
+    bool events = (ctx->capabilities & DISPLAY_CAPABILITY_FRAME_EVENTS) &&
+                  (byte == DISPLAY_FRAME_EVENTS || byte == DISPLAY_FRAME_EVENTS_IDLE);
+    if (ctx->frame_events && !events) {
+        if (*fence_fd >= 0)
+            close(*fence_fd);
+        *fence_fd = -1;
+        mark_lost(ctx, ctx->generation);
+        errno = EPROTO;
+        return -1;
+    }
+    ctx->frame_events = ctx->queue_pending = events;
+    ctx->allow_idle = (ctx->capabilities & DISPLAY_CAPABILITY_IDLE_WAIT) &&
+                      (byte == DISPLAY_FRAME_ALLOW_IDLE ||
+                       (events && byte == DISPLAY_FRAME_EVENTS_IDLE));
     return 1;
 }
 

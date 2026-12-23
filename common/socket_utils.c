@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -103,6 +104,62 @@ int recv_fds(int sock, void *data, size_t data_len,
     }
 
     return n > 0 ? (int)n : -1;
+}
+
+int send_fence_event(int sock, uint8_t byte, int fence_fd)
+{
+    ssize_t n;
+    do {
+        n = send_fds_once(sock, &byte, 1, &fence_fd, fence_fd >= 0, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    return n == 1 ? 0 : -1;
+}
+
+/* Exactly one byte and at most one optional fence. CMSG_SPACE can fit an
+ * extra descriptor in the alignment padding. Reject it and truncation on
+ * negotiated channels, closing every descriptor even on protocol errors. */
+int recv_fence_event(int sock, uint8_t *byte, int *fence_fd)
+{
+    *fence_fd = -1;
+    struct iovec iov = { .iov_base = byte, .iov_len = 1 };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } control;
+    struct msghdr msg = {
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = control.buf, .msg_controllen = sizeof(control.buf),
+    };
+    ssize_t n;
+    do {
+        n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0)
+        return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    bool invalid = n != 1 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
+            invalid = true;
+            continue;
+        }
+        const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        const int *fds = (const int *)CMSG_DATA(c);
+        for (size_t i = 0; i < count; ++i) {
+            if (*fence_fd < 0)
+                *fence_fd = fds[i];
+            else {
+                close(fds[i]);
+                invalid = true;
+            }
+        }
+    }
+    if (!invalid)
+        return 1;
+    if (*fence_fd >= 0)
+        close(*fence_fd);
+    *fence_fd = -1;
+    errno = n == 0 ? ECONNRESET : EPROTO;
+    return -1;
 }
 
 static int connect_unix_with_flags(const char *path, int flags)

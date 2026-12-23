@@ -20,6 +20,30 @@
 
 #define MAX_BUFS 8
 
+/* Optional primary-display idle negotiation. The first word of buf_select
+ * remains the slot index. The consumer advertises this tag in a second word
+ * before sharing the memfd. An opting-in producer marks the completion byte
+ * of a real frame to allow an unbounded wait for the NEXT frame. Older peers
+ * have a one-word memfd or send zero and keep the five-second watchdog. */
+#define DISPLAY_IDLE_CAPABILITY UINT32_C(0x49444c31)
+#define DISPLAY_FRAME_ALLOW_IDLE 0x49
+#define DISPLAY_CAPABILITY_IDLE_WAIT 0x01u
+
+/* Primary frame events v1. The consumer offers a third buf_select word.
+ * Only a producer requesting events in its render-done byte activates the
+ * reverse direction of the fence socket. The first selection still uses the
+ * eventfd. From then on, one byte reports the queue result and another
+ * selects the next slot (0..MAX_BUFS-1), with an optional SCM_RIGHTS fd.
+ * The selected index must also match the shared first word. No extra hello
+ * descriptors or changes to the input/output streams are needed. */
+#define DISPLAY_CAPABILITY_FRAME_EVENTS 0x02u
+#define DISPLAY_FRAME_EVENTS_CAPABILITY UINT32_C(0x46524531)
+#define DISPLAY_FRAME_EVENTS 0x45
+#define DISPLAY_FRAME_EVENTS_IDLE 0x65
+#define DISPLAY_EVENT_QUEUED 0x80
+#define DISPLAY_EVENT_DROPPED 0x81
+#define DISPLAY_EVENT_ACQUIRE 0x40
+
 struct ctrl_msg {
     uint32_t type;
     uint32_t size;

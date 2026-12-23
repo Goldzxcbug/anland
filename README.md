@@ -23,6 +23,7 @@
 
 - [Anland User Guide](doc/UserManual/anland_guide.md) - install Anland and connect a supported Wayland desktop through chroot or Droidspaces.
 - [Anland Settings Guide](doc/UserManual/anland_settings_guide.md) - configure input, display, connection, audio, and window behavior in the Android app.
+- [Standalone Wayland producer](producers/wayland/README.md) - build and run Wayland clients or stock KWin and Plasma on Anland, with PipeWire audio.
 
 ---
 
@@ -404,8 +405,14 @@ sequenceDiagram
   `trigger_refresh()`.
 - `trigger_refresh()` sends 1 byte (+ optionally fence fd via `SCM_RIGHTS`)
   on the fence socketpair.
-- `refresh_done()` waits on fence channel with a **5 s** timeout, reads the message,
-  returns the fence fd (or `-1` if none).
+- `refresh_done()` reads the completion byte and returns the optional fence fd
+  (`-1` if absent). The first frame of a primary connection has a **5 s** timeout.
+- A consumer can advertise `DISPLAY_IDLE_CAPABILITY` in the second 32-bit word of
+  `buf_select`. The first word still holds the selected index. After checking the
+  tag, an opted-in producer sends `DISPLAY_FRAME_ALLOW_IDLE` with a completed
+  frame. This lets the consumer wait for the next frame without a timer. The
+  stop fd and socket hangups still wake the wait. Reconnection resets this
+  negotiation. A legacy peer on either side keeps the 5 s timeout.
 
 ### 7.1 Clipboard exchange (V3)
 
@@ -543,7 +550,7 @@ stateDiagram-v2
     Fallback --> Connected: FDS_READY seen<br/>→ push_dmabufs()
 
     Connected --> Connected: select / refresh frames
-    Connected --> Fallback: send fail<br/>refresh timeout 5s<br/>→ enter_fallback()
+    Connected --> Fallback: disconnect or send failure<br/>5s timeout when idle wait is off<br/>→ enter_fallback()
 
     note right of Fallback
         enter_fallback() rebuilds eventfd/socketpair/shm
@@ -563,7 +570,7 @@ stateDiagram-v2
 | Event | Detected by | Reaction |
 |-------|-------------|----------|
 | Producer drops consumer | `POLLHUP`/`POLLERR` on `data_fd`, or send failure | `enter_fallback()`: release consumer resources, fire callback, resume 200 ms reconnect timer. |
-| Consumer loses producer | send failure or 5 s `refresh_done` timeout | `enter_fallback()`: tear down + rebuild eventfd/socketpair/shm, re‑send `CONSUMER_HELLO` (re‑deposit). |
+| Consumer loses producer | socket hangup, send failure or 5 s timeout when idle wait is off | Rebuild eventfd/socketpair/shm and re‑send `CONSUMER_HELLO`. |
 | Consumer reconnects mid‑session | daemon `CONSUMER_HELLO` with ≥3 fds | replaces deposited fds; if a producer is waiting, delivers immediately. |
 | Either peer reconnects | new `*_HELLO` | the daemon frees the previous client of that role and installs the new one. |
 

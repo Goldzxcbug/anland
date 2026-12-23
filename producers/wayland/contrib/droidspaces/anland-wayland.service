@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Anland Wayland host for the drm Plasma desktop
+Requires=user-runtime-dir@1000.service
+After=user-runtime-dir@1000.service
+Before=desktop-session.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=Gold
+# Keep the compositor in the same Droidspaces foreground class as Gold's KWin.
+Slice=user-1000.slice
+EnvironmentFile=-/etc/environment
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=WAYLAND_DISPLAY=wayland-anland
+Environment=LD_LIBRARY_PATH=/opt/anland-wayland/lib
+UMask=0077
+# This profile expects stock kwin_wayland_wrapper to open wayland-0 for Gold.
+ExecStart=/opt/anland-wayland/bin/anland-wayland --socket wayland-anland --anland-socket /run/display.sock --renderer auto --ubwc --scale 150 --stats --ime-fcitx /usr/bin/fcitx5 --nested-clipboard /run/user/1000/wayland-0
+ExecStartPost=/bin/bash -c 'for i in {1..100}; do if [[ -S /run/user/1000/wayland-anland ]] && /usr/bin/timeout 1 /usr/bin/wayland-info >/dev/null 2>&1; then exit 0; fi; sleep 0.1; done; exit 1'
+TimeoutStartSec=15
+Restart=on-failure
+RestartSec=2

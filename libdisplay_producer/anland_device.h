@@ -196,6 +196,9 @@ typedef void (*anland_device_pre_release_cb)(void *userdata);
 anland_device *anland_device_open(const char *socket_path);
 /* Connector may be absent; geometry remains unknown until connect succeeds. */
 anland_device *anland_device_open_deferred(const char *socket_path);
+/* Explicit endpoint for isolated sessions. Never claim another display when
+ * this socket is absent during startup or a daemon restart. */
+anland_device *anland_device_open_deferred_at(const char *socket_path);
 /* Takes the four display service fds on success and failure. */
 anland_device *anland_device_open_from_fds(const int *fds, const struct screen_info *info,
                                            const char *name);
@@ -278,7 +281,28 @@ void anland_device_set_pre_release_cb(anland_device *dev,
 
 /* Data channel fd (consumer input / our output events). */
 int anland_device_data_fd(anland_device *dev);
-/* eventfd signalled when the consumer has presented a frame (buffer-ready). */
+/* Borrowed control fd for a primary device. Monitor closure even when no
+ * frames are submitted. The device owns the descriptor. */
+int anland_device_daemon_fd(const anland_device *dev);
+/* After a deferred connect returns NO_CONSUMER, wait on this borrowed fd.
+ * Set *writable to true for a pending request write, otherwise wait for read.
+ * Re-read after every connect attempt: the fd and interest can change. */
+int anland_device_connect_fd(const anland_device *dev, bool *writable);
+/* Call once per active connection. True only with a compatible primary
+ * consumer. Its wait becomes indefinite after the first successful pageflip. */
+bool anland_device_enable_idle(anland_device *dev);
+/* Request separate queue acknowledgement and target readiness on the
+ * primary connection. The returned descriptor is borrowed, -1 means legacy.
+ * With events, only the first selection uses the buffer-ready eventfd. */
+int anland_device_enable_frame_events(anland_device *dev);
+enum {
+    ANLAND_DEVICE_QUEUED = -1,
+    ANLAND_DEVICE_DROPPED = -2,
+};
+/* 1 = got a queue result above or a nonnegative target index, 0 = EAGAIN,
+ * -1 = retire this connection. A returned acquire_fd >= 0 is caller-owned. */
+int anland_device_read_frame_event(anland_device *dev, int *event, int *acquire_fd);
+/* eventfd signalled for each legacy selection and the first target. */
 int anland_device_buffer_ready_fd(anland_device *dev);
 /* Audio socketpair endpoint (playback+capture PCM), or -1 in fallback. */
 int anland_device_audio_fd(anland_device *dev);

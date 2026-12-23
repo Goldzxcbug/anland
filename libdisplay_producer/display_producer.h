@@ -54,6 +54,16 @@ void set_render_fence(display_ctx *ctx, int fence_fd);
 /* Signal the consumer that the current frame is done by sending one message (with
  * the render fence, if any) on the dedicated fence channel. No-op in fallback. */
 int  trigger_refresh(display_ctx *ctx);
+/* Opt into idle after a real frame, only if the connected consumer supports it. */
+bool enable_idle_frames(display_ctx *ctx);
+/* Opt into queue results and target events for this connection. Returns the
+ * borrowed socket to watch, or -1 for the legacy eventfd-only handshake.
+ * The first target always arrives on the eventfd. Read one event at a time.
+ * Returns 1 for an event, 0 for EAGAIN and -1 for disconnect/protocol error.
+ * event is DISPLAY_EVENT_QUEUED, DISPLAY_EVENT_DROPPED, or a slot index.
+ * A nonnegative acquire_fd belongs to the caller and gates writes to that slot. */
+int enable_frame_events(display_ctx *ctx);
+int read_frame_event(display_ctx *ctx, int *event, int *acquire_fd);
 
 /* Pull one pending input event. Returns 1 if an event was written, 0 if none was
  * available, -1 on consumer loss. No-op (returns 0) in fallback.
@@ -146,6 +156,8 @@ void force_fallback(display_ctx *ctx);
 int  try_exit_fallback(display_ctx *ctx);
 
 int  get_data_fd(display_ctx *ctx);
+int  get_daemon_fd(const display_ctx *ctx);
+int  get_connect_fd(const display_ctx *ctx, bool *writable);
 /* Current local end of the audio socketpair, or -1 in fallback. Changes across
  * reconnects; re-point the audio engine on each exit/enter fallback. */
 int  get_audio_fd(display_ctx *ctx);

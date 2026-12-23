@@ -155,6 +155,16 @@ static anland_device *device_open(const char *socket_path, bool deferred)
 anland_device *anland_device_open(const char *path) { return device_open(path, false); }
 anland_device *anland_device_open_deferred(const char *path) { return device_open(path, true); }
 
+anland_device *anland_device_open_deferred_at(const char *path)
+{
+    if (!path || !*path) {
+        errno = EINVAL;
+        return NULL;
+    }
+    display_ctx *ctx = try_socket_mode(path, true);
+    return ctx ? device_create(ctx, path, "ANLAND-1", true, true) : NULL;
+}
+
 anland_device *anland_device_open_from_fds(const int *fds, const struct screen_info *info,
                                            const char *name)
 {
@@ -307,6 +317,38 @@ int anland_device_data_fd(anland_device *dev)
     if (!dev)
         return -1;
     return get_data_fd(dev->ctx);
+}
+
+int anland_device_daemon_fd(const anland_device *dev)
+{
+    return get_daemon_fd(dev ? dev->ctx : NULL);
+}
+
+int anland_device_connect_fd(const anland_device *dev, bool *writable)
+{
+    return get_connect_fd(dev ? dev->ctx : NULL, writable);
+}
+
+bool anland_device_enable_idle(anland_device *dev)
+{
+    return enable_idle_frames(dev ? dev->ctx : NULL);
+}
+
+int anland_device_enable_frame_events(anland_device *dev)
+{
+    return dev ? enable_frame_events(dev->ctx) : -1;
+}
+
+int anland_device_read_frame_event(anland_device *dev, int *event, int *acquire_fd)
+{
+    int rc = read_frame_event(dev ? dev->ctx : NULL, event, acquire_fd);
+    if (rc == 1) {
+        if (*event == DISPLAY_EVENT_QUEUED)
+            *event = ANLAND_DEVICE_QUEUED;
+        else if (*event == DISPLAY_EVENT_DROPPED)
+            *event = ANLAND_DEVICE_DROPPED;
+    }
+    return rc;
 }
 
 int anland_device_buffer_ready_fd(anland_device *dev)

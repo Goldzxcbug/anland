@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.10)
 project(anland C)
 
+option(ANLAND_BUILD_WAYLAND "Build the standalone Wayland compositor for Anland" OFF)
+
 set(CMAKE_C_STANDARD 11)
 include(CTest)
 if(BUILD_TESTING AND NOT ANDROID)
@@ -15,6 +17,10 @@ if(BUILD_TESTING AND NOT ANDROID)
     target_compile_options(anland_hdr_device_control_test PRIVATE -ffunction-sections -fdata-sections)
     set_property(TARGET anland_hdr_device_control_test APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--gc-sections")
     add_test(NAME hdr_device_control COMMAND anland_hdr_device_control_test)
+    # These tests call the producer API inside assert(), including in release CI.
+    foreach(test_target anland_tablet_test anland_hdr_policy_test anland_hdr_device_control_test)
+        target_compile_options(${test_target} PRIVATE -UNDEBUG)
+    endforeach()
 endif()
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wpedantic")
 add_library(socket_utils STATIC common/socket_utils.c)
@@ -42,7 +48,17 @@ else()
     add_library(display_consumer SHARED libdisplay_consumer/display_consumer.c)
     target_link_libraries(display_consumer socket_utils pthread)
 
+    if(ANLAND_BUILD_WAYLAND)
+        add_subdirectory(producers/wayland)
+    endif()
+
     if(BUILD_TESTING)
+        add_executable(anland_frame_events_test libdisplay_producer/tests/frame_events_test.c)
+        target_include_directories(anland_frame_events_test PRIVATE libdisplay_daemon)
+        target_link_libraries(anland_frame_events_test PRIVATE display_producer display_daemon_lib socket_utils pthread)
+        add_test(NAME producer_frame_events COMMAND anland_frame_events_test)
+        set_tests_properties(producer_frame_events PROPERTIES TIMEOUT 15)
+
         add_executable(anland_render_wait_test libdisplay_consumer/tests/render_wait_test.c)
         target_include_directories(anland_render_wait_test PRIVATE libdisplay_consumer)
         target_link_libraries(anland_render_wait_test PRIVATE display_consumer socket_utils pthread)

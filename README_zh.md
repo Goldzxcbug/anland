@@ -16,6 +16,7 @@
 
 - [Anland 使用指南](doc/UserManual/anland_guide_zh.md) - 安装 Anland，并通过 chroot 或 Droidspaces 连接支持 Anland 的 Wayland 桌面。
 - [Anland 设置使用说明](doc/UserManual/anland_settings_guide_zh.md) - 配置 Android 应用中的输入、显示、连接、音频与窗口行为。
+- [通用 Wayland 后端](producers/wayland/README.md) - 编译独立合成器，运行 Wayland 应用或原版 KWin 和 Plasma，并接入 PipeWire 音频。
 
 ---
 
@@ -379,8 +380,8 @@ sequenceDiagram
 - `select_dmabuf(idx)` → 写入下标并触发信号。
 - producer 被唤醒后读下标、渲染、可选存 fence、再调用 `trigger_refresh()`。
 - `trigger_refresh()` 在 fence socketpair 上发送 1 字节 + 可选 SCM_RIGHTS fence fd。
-- `refresh_done()` 在 fence 通道上等待，**5 秒**超时即进入 fallback，
-  读取消息后返回 fence fd（或 `-1` 无 fence）。
+- `refresh_done()` 收到帧完成消息后返回 fence fd，没有 fence 时返回 `-1`。主显示通道的首帧等待上限为 **5 秒**。
+- 消费端可在 `buf_select` 的第二个 32 位字写入 `DISPLAY_IDLE_CAPABILITY`，第一个字仍保存缓冲区下标。生产端确认标记并启用空闲等待后，随已完成的帧发送 `DISPLAY_FRAME_ALLOW_IDLE`。消费端随后可以无限期等待下一帧，停止信号和套接字断开仍会唤醒等待。断线重连后重新协商。任一端使用旧协议时仍保留 5 秒超时。
 
 ### 7.1 剪贴板交换（V3）
 
@@ -513,7 +514,7 @@ stateDiagram-v2
     Fallback --> Connected: FDS_READY seen 收到通知<br/>→ push_dmabufs() 推送缓冲区
 
     Connected --> Connected: select / refresh frames 选帧/呈现
-    Connected --> Fallback: send fail · 发送失败<br/>refresh timeout 5s · 刷新超时<br/>→ enter_fallback()
+    Connected --> Fallback: 断连或发送失败<br/>未启用空闲等待时 5 秒超时<br/>→ enter_fallback()
 
     note right of Fallback
         enter_fallback() rebuilds eventfd/socketpair/shm
@@ -533,7 +534,7 @@ stateDiagram-v2
 | 事件 | 检测方 | 反应 |
 |------|--------|------|
 | Producer 丢失 consumer | `POLLHUP`/`POLLERR` on `data_fd`, 或发送失败 | `enter_fallback()`: 释放 consumer 资源，触发回调，恢复 200 ms 重连定时器 |
-| Consumer 失去 producer | 发送失败或 5 秒 `refresh_done` 超时 | `enter_fallback()`: 拆除并重建 eventfd/socketpair/shm，重新发送 `CONSUMER_HELLO`（重新寄存） |
+| Consumer 失去 producer | 套接字断开、发送失败，或未启用空闲等待时超过 5 秒 | 重建 eventfd/socketpair/shm，重新发送 `CONSUMER_HELLO`（重新寄存） |
 | Consumer 会话中重连 | daemon 收到带 ≥3 fd 的 `CONSUMER_HELLO` | 替换已寄存的 fd；若有 producer 正在等待则立即交付 |
 | 任一端重连 | 新的 `*_HELLO` | daemon 释放该角色的旧连接并接纳新连接 |
 
