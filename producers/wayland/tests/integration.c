@@ -865,6 +865,7 @@ int main(int argc, char **argv) {
   if (argc == 4 && !strcmp(argv[3], "--frame-events"))
     manual_panel = frame_events = true;
   bool ime_keys = argc == 4 && !strcmp(argv[3], "--ime-keys");
+  bool palm = argc == 4 && !strcmp(argv[3], "--palm-rejection");
   bool relay = argc == 4 && !strcmp(argv[3], "--relay");
   bool audio = argc == 4 && !strcmp(argv[3], "--audio");
   bool color = false;
@@ -882,7 +883,7 @@ int main(int argc, char **argv) {
   }
   char *zoom = argc == 4 && argv[3][0] != '-' ? argv[3] : "150";
   CHECK(argc != 4 || argv[3][0] != '-' || local_only || ime_keys || relay ||
-        audio || nested || color || manual_panel);
+        audio || nested || color || manual_panel || palm);
   int percent = atoi(zoom);
   CHECK(percent >= 75 && percent <= 300);
   char *daemon_args[] = {argv[1], endpoint, NULL};
@@ -894,7 +895,7 @@ int main(int argc, char **argv) {
   char *extra = legacy_consumer ? NULL
                 : legacy        ? "--legacy-keepalive"
                 : relay ? "--ime-fcitx"
-                        : (local_only || ime_keys || nested ? argv[3] : NULL);
+                        : (local_only || ime_keys || nested || palm ? argv[3] : NULL);
   char *server_args[] = {argv[2],     "--anland-socket",
                          endpoint,    "--socket",
                          SOCKET_NAME, "--renderer",
@@ -955,6 +956,8 @@ int main(int argc, char **argv) {
   if (manual_panel)
     check_frame_events();
   check_scale();
+  if (palm)
+    check_palm_rejection(consumer, &client);
 #ifdef AW_COLOR_MANAGEMENT
   if (color)
     check_color(SOCKET_NAME);

@@ -16,6 +16,7 @@ struct stylus {
   struct wl_listener focus_gone;
   struct tablet_cursor cursor;
   uint64_t cursor_role;
+  int64_t near_until;
   int device; /* first slot for this device_id */
   bool emulate;
 };
@@ -414,6 +415,14 @@ struct tablet_state *tablet_create(struct server *server) {
   return state;
 }
 
+bool tablet_pen_near(const struct tablet_state *state) {
+  const int64_t now = now_ms();
+  for (int i = 0; i < ANLAND_TABLET_MAX_TOOLS; ++i)
+    if (state->tools[i].near_until > now)
+      return true;
+  return false;
+}
+
 bool tablet_feed(struct tablet_state *state,
                  const anland_device_input_t *event) {
   anland_tablet_sample previous, sample;
@@ -446,6 +455,15 @@ bool tablet_feed(struct tablet_state *state,
       struct binding *binding;
       wl_list_for_each(binding, &state->bindings, link) announce(binding, tool);
     }
+    if (result && state->server->palm_rejection) {
+      /* Zygone's one-second guard, per tool. A missing proximity-out must
+       * not disable touch indefinitely. Only validated frames count. */
+      const int64_t now = now_ms();
+      const bool near = sample.flags & TABLET_FLAG_PROXIMITY;
+      if (near && tool->near_until <= now)
+        seat_cancel_touches(state->server);
+      tool->near_until = near ? now + 1000 : 0;
+    }
     if (result)
       publish(tool, &sample);
     return true;
@@ -454,8 +472,10 @@ bool tablet_feed(struct tablet_state *state,
 }
 
 void tablet_cancel(struct tablet_state *state) {
-  for (int i = 0; i < ANLAND_TABLET_MAX_TOOLS; ++i)
+  for (int i = 0; i < ANLAND_TABLET_MAX_TOOLS; ++i) {
+    state->tools[i].near_until = 0;
     leave(&state->tools[i], (uint32_t)now_ms());
+  }
 }
 
 void tablet_release(struct tablet_state *state) {

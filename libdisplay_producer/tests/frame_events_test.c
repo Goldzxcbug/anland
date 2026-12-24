@@ -292,6 +292,17 @@ static void test_compatibility(void)
     /* An offer alone cannot change an old producer's render-done byte. */
     struct peer p = connect_peer(offers, sizeof(offers), true);
     flip(p, 0);
+    int done = eventfd(3, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(done >= 0 && !anland_device_commit(device, 0));
+    CHECK(!anland_device_pageflip(device, done, NULL, NULL));
+    CHECK(fcntl(done, F_GETFD) == -1 && errno == EBADF);
+    uint8_t byte;
+    int received;
+    CHECK(recv_fds(p.fence, &byte, 1, &done, 1, &received) == 1);
+    CHECK(byte == 0 && received == 1);
+    eventfd_t value;
+    CHECK(!eventfd_read(done, &value) && value == 3);
+    close(done);
     retire(p);
 
     /* The two capabilities are independent. Unknown tags are not offers. */

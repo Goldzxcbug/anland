@@ -62,7 +62,7 @@ static struct session open_session_with_caps(uint32_t caps, int slots)
     struct session session = { .slots = slots };
     int control[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, control) == 0);
-    if (caps == DISPLAY_CAPABILITY_IDLE_WAIT)
+    if (!caps)
         CHECK(connect_to_deamon_with_fd_timeout(&session.ctx, control[0], 100) == 0);
     else
         CHECK(connect_to_deamon_with_fd_timeout_capabilities(&session.ctx, control[0], 100, caps) == 0);
@@ -83,7 +83,7 @@ static struct session open_session_with_caps(uint32_t caps, int slots)
 
 static struct session open_session(void)
 {
-    return open_session_with_caps(DISPLAY_CAPABILITY_IDLE_WAIT, 1);
+    return open_session_with_caps(0, 1);
 }
 
 static void close_peers(struct session *session)
@@ -275,6 +275,34 @@ static void check_legacy_frame_events(void)
         CHECK(!display_frame_events_active(session.ctx));
         CHECK(select_dmabuf(session.ctx, 0) == 0);
         check_eventfd_selection(&session);
+        close_session(&session);
+    }
+}
+
+static void check_legacy_completion(void)
+{
+    /* The APK offers both extensions. A producer that never opts in must
+     * still see eventfd selections and the legacy handling of extra fds. */
+    const uint32_t caps[] = { 0, DISPLAY_CAPABILITY_IDLE_WAIT | DISPLAY_CAPABILITY_FRAME_EVENTS };
+    for (size_t i = 0; i < sizeof(caps) / sizeof(*caps); ++i) {
+        struct session session = open_session_with_caps(caps[i], 1);
+        select_frame(&session);
+        check_eventfd_selection(&session);
+        int source = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        CHECK(source >= 0);
+        int sent[] = {source, source, source};
+        CHECK(send_fds(session.peers[1], "\0", 1, sent, 3) == 0);
+        int fence;
+        CHECK(wait_render_done(session.ctx, -1, &fence) == 1);
+        check_fence(source, fence);
+        CHECK(!display_frame_events_active(session.ctx));
+        CHECK(select_dmabuf(session.ctx, 0) == 0);
+        check_eventfd_selection(&session);
+        /* A half-close on the control channel does not discard a legacy
+         * completion that is already available on the fence channel. */
+        CHECK(shutdown(session.control, SHUT_WR) == 0);
+        complete_frame(&session, 0, source);
+        close(source);
         close_session(&session);
     }
 }
@@ -569,6 +597,10 @@ static void check_timeout_and_reconnect(void)
     int old_audio = dup_display_audio_fd(session.ctx);
     CHECK(old_audio >= 0);
 
+    /* An unsolicited idle byte must not disable a legacy caller's watchdog. */
+    check_selection(&session, 0, 0);
+    complete_frame(&session, DISPLAY_FRAME_ALLOW_IDLE, -1);
+    CHECK(select_dmabuf(session.ctx, 0) == 0);
     int fence;
     int64_t start = now_ms();
     CHECK(wait_render_done(session.ctx, -1, &fence) == -1 && fence == -1);
@@ -581,6 +613,7 @@ static void check_timeout_and_reconnect(void)
     CHECK(fallbacks == 1 && connections == 1);
     receive_hello(&session);
     select_frame(&session);
+    check_selection(&session, 0, 0);
     CHECK(fallbacks == 1 && connections == 2);
 
     int new_audio = dup_display_audio_fd(session.ctx);
@@ -646,6 +679,7 @@ int main(void)
     check_active_buffer_registration();
     check_frames_and_stop();
     check_legacy_frame_events();
+    check_legacy_completion();
     check_frame_events();
     check_frame_event_reconnect();
     check_frame_event_interrupt();

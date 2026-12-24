@@ -47,7 +47,8 @@ build-wayland/producers/wayland/anland-wayland \
 - 构建环境提供 `color-management-v1.xml` 时支持 `wp_color_manager_v1` 的 SDR 子集，采用 sRGB 原色和 Gamma 2.2，白色参考亮度为 80 cd/m²。未实现 HDR 或广色域转换。
 - 新版 APK 与后端协商成功后，日志会出现 `idle without keepalive`。画面没有更新时，后端停止提交帧，直到客户端或输入带来新内容。光标闪烁、时钟和动画仍可触发更新。旧版 APK 或指定 `--legacy-keepalive` 时每两秒提交一次保活帧。断开和重新打开 APK 时保留 Wayland 客户端。
 - 默认跟随消费端刷新率。收到输入后，每四个刷新周期最多允许一帧提前半个周期，下一帧仍按原节拍调度。`--fixed-pacing` 可关闭提前提交。`--max-fps 60` 可同时限制提交频率和客户端看到的刷新率，实际限帧时关闭提前提交。
-- 键盘使用 XKB。触摸屏默认发送多点触控，`--touchpad` 切换为触控板手势。支持相对鼠标、指针约束和 tablet-v2。应用未绑定数位笔协议时可回退到鼠标事件。
+- 键盘使用 XKB。触摸屏默认发送多点触控，`--touchpad` 以触控板模式启动。运行时可四指轻点切换模式。支持相对鼠标、指针约束和 tablet-v2。应用未绑定数位笔协议时可回退到鼠标事件。
+- 默认允许笔和手指同时操作。绘画时可加 `--palm-rejection` 启用 Zygone 的防误触逻辑。笔进入感应范围后会取消当前触摸并屏蔽新的手指输入，包括触摸屏模拟的触控板手势。笔离开后可重新落指。若没有收到离开事件，最后一次感应报告满一秒后也会恢复。此选项只影响本后端。
 
 ### 帧提交和同步
 
@@ -55,7 +56,7 @@ build-wayland/producers/wayland/anland-wayland \
 
 GLES 路径按 `wl_buffer` 的生命周期最多缓存 16 个 EGLImage。每次重新挂载仍会检查写入依赖并重新绑定纹理。未完成的写入交给 Wayland 事件循环等待。合成器持有正在读取的输入，直到 GPU 读取结束。销毁缓冲区或断开显示连接会清理相应的缓存。
 
-新 APK 和生产端通过 `DISPLAY_CAPABILITY_FRAME_EVENTS` 协商，保留原有五个 HELLO 描述符。日志中 `queue events` 表示队列确认与下一槽分开传递，`legacy rotation` 表示兼容旧协议。首个目标仍由 eventfd 通知，后续在原 Fence 通道接收队列结果、槽号及可选 acquire fence。GLES 可把依赖交给 GPU，CPU 路径异步等候，未改写的槽把原依赖传回消费端。
+消费端普通连接接口保留原来的单字选槽和 5 秒超时。新 APK 在主显示连接时显式声明 `DISPLAY_CAPABILITY_IDLE_WAIT` 和 `DISPLAY_CAPABILITY_FRAME_EVENTS`，由生产端按需启用，保留原有五个 HELLO 描述符。日志中 `queue events` 表示队列确认与下一槽分开传递，`legacy rotation` 表示兼容旧协议。首个目标仍由 eventfd 通知，后续在原 Fence 通道接收队列结果、槽号及可选 acquire fence。GLES 可把依赖交给 GPU，CPU 路径异步等候，未改写的槽把原依赖传回消费端。
 
 `wl_surface.frame` 允许客户端绘制下一帧。新协议在 APK 排队成功和本次绘制均完成之后发送软件估计的 `wp_presentation` 反馈。排队失败、断线和未采用的内容会收到丢弃通知。反馈不带硬件时间、垂直同步或零拷贝标志，无法据此计算物理屏幕延迟。
 
@@ -116,7 +117,7 @@ pactl get-sink-mute anland-speaker
 
 如果只显示 `auto_null`，检查生产端与用户服务是否使用同一个 `XDG_RUNTIME_DIR`、是否加载本次构建的 `libdisplay_producer.so`，以及是否禁用了音频。设备存在时可在 Plasma 选择 **Anland remote speaker**。空闲时显示 `SUSPENDED` 属于正常状态，播放期间应切换到 `RUNNING`。
 
-新版 APK 默认在最后一包 PCM 后约 1.5 秒停止播放流，收到下一包时恢复。未启用麦克风时采集线程等待事件。开启音频保活会让播放流持续运行。可在安装 Android NDK 的 Linux 主机上运行 `consumers/anland_v5/android_consumer/app/src/test/native/run_native_audio_idle_test.sh`，使用模拟 AAudio 检查空闲、重连和停止逻辑。
+APK 默认在最后一包 PCM 后约 1.5 秒停止播放流，收到下一包时恢复。开启音频保活会让播放流持续运行。
 
 ### 剪贴板和输入法
 

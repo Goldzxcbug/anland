@@ -10,6 +10,7 @@ void tablet_destroy(struct tablet_state *state);
 bool tablet_feed(struct tablet_state *state,
                  const anland_device_input_t *event);
 void tablet_cancel(struct tablet_state *state);
+bool tablet_pen_near(const struct tablet_state *state);
 void tablet_release(struct tablet_state *state);
 
 #endif

@@ -65,7 +65,6 @@ struct display_ctx {
     int      buf_count;
     // Input framing state survives partial socket reads; owned by this context.
     unsigned char *input_bytes;
-    unsigned char input_inline[sizeof(struct data_msg) + sizeof(struct InputEvent)];
     size_t input_size, input_used;
     int input_kind;
     int input_fds[64], input_fd_count;
@@ -97,15 +96,6 @@ static bool has_consumer_fds(const display_ctx *ctx)
                    ctx->fence_fd >= 0 || ctx->audio_fd >= 0);
 }
 
-static void clear_input_record(display_ctx *ctx)
-{
-    if (ctx->input_bytes != ctx->input_inline)
-        free(ctx->input_bytes);
-    ctx->input_bytes = NULL;
-    ctx->input_size = ctx->input_used = 0;
-    ctx->input_kind = 0;
-}
-
 /* Keep the daemon connection. Callers own fallback state and callbacks. */
 static void release_consumer_resources(display_ctx *ctx)
 {
@@ -124,7 +114,8 @@ static void release_consumer_resources(display_ctx *ctx)
         }
     }
     ctx->buf_count = 0;
-    clear_input_record(ctx);
+    free(ctx->input_bytes); ctx->input_bytes = NULL;
+    ctx->input_size = ctx->input_used = 0; ctx->input_kind = 0;
     for (int i = 0; i < ctx->input_fd_count; ++i) close(ctx->input_fds[i]);
     ctx->input_fd_count = 0;
 
@@ -133,7 +124,7 @@ static void release_consumer_resources(display_ctx *ctx)
     if (ctx->buf_ready_efd >= 0)    { close(ctx->buf_ready_efd);    ctx->buf_ready_efd = -1; }
     if (ctx->fence_fd >= 0)         { close(ctx->fence_fd);         ctx->fence_fd = -1; }
     if (ctx->audio_fd >= 0)         { close(ctx->audio_fd);         ctx->audio_fd = -1; }
-    set_render_fence(ctx, -1);
+    if (ctx->pending_render_fence >= 0) { close(ctx->pending_render_fence); ctx->pending_render_fence = -1; }
     if (ctx->shm_ptr)               { munmap((void *)ctx->shm_ptr, sizeof(uint32_t)); ctx->shm_ptr = NULL; }
     if (ctx->shm_fd >= 0)           { close(ctx->shm_fd);           ctx->shm_fd = -1; }
 }
@@ -477,18 +468,59 @@ int read_frame_event(display_ctx *ctx, int *event, int *acquire_fd)
 
 int trigger_refresh(display_ctx *ctx)
 {
-    /* Each completion is one byte and an optional render fence. Retire a
-     * failed channel so a consumer waiting without a timeout wakes up. */
-    if (!ctx->fallback) {
-        uint8_t event = ctx->allow_idle ? DISPLAY_FRAME_ALLOW_IDLE : 0;
-        if (ctx->frame_events)
-            event = ctx->allow_idle ? DISPLAY_FRAME_EVENTS_IDLE : DISPLAY_FRAME_EVENTS;
-        if (send_fence_event(ctx->fence_fd, event, ctx->pending_render_fence) < 0) {
-            enter_fallback(ctx);
-            return -1;
+    if (ctx->fallback) {
+        if (ctx->pending_render_fence >= 0) {
+            close(ctx->pending_render_fence);
+            ctx->pending_render_fence = -1;
         }
+        return 0;
     }
-    set_render_fence(ctx, -1);
+
+    /* Send exactly one render-done message per frame on the dedicated fence channel
+     * (producer->consumer). The message itself is the "frame rendered" signal -- no
+     * separate eventfd, no cross-channel ordering. The render fence rides as
+     * SCM_RIGHTS ancillary data when we have one; otherwise a bare byte is sent so
+     * the consumer's per-frame recv always has exactly one message (it then queues
+     * with -1). The consumer hands the fence to queueBuffer -> SurfaceFlinger waits
+     * GPU-side. NON-BLOCKING: this runs on kwin's main thread, which must never block
+     * on our socket. In lockstep the consumer always drains, so the one-message
+     * buffer never fills; a momentary miss self-heals via the consumer's 5s
+     * poll->fallback rather than freezing the compositor. data_fd's reverse direction
+     * is intentionally left unused (reserved for future extension). */
+    uint8_t b = ctx->allow_idle ? DISPLAY_FRAME_ALLOW_IDLE : 0;
+    if (ctx->frame_events)
+        b = ctx->allow_idle ? DISPLAY_FRAME_EVENTS_IDLE : DISPLAY_FRAME_EVENTS;
+    struct iovec iov = { .iov_base = &b, .iov_len = 1 };
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } cmsg;
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+    };
+    if (ctx->pending_render_fence >= 0) {
+        msg.msg_control = cmsg.buf;
+        msg.msg_controllen = sizeof(cmsg.buf);
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &ctx->pending_render_fence, sizeof(int));
+    }
+    /* Legacy producers make one attempt, including on EINTR. */
+    ssize_t sent;
+    do {
+        sent = sendmsg(ctx->fence_fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (b && sent < 0 && errno == EINTR);
+    if (sent != (ssize_t)iov.iov_len) {
+        enter_fallback(ctx);
+        return -1;
+    }
+    if (ctx->pending_render_fence >= 0) {
+        close(ctx->pending_render_fence);
+        ctx->pending_render_fence = -1;
+    }
     return 0;
 }
 
@@ -504,10 +536,10 @@ static int64_t monotonic_ms(void)
  * than ever parsing leftover payload as an event. Callers serialize the context. */
 static int input_step(display_ctx *ctx, void *out, size_t size, int kind, int timeout_ms)
 {
+    if (ctx->fallback) return 0;
     if (!ctx->input_bytes) {
         if (!size || size > 1024u * 1024u) { enter_fallback(ctx); return -1; }
-        ctx->input_bytes = size <= sizeof(ctx->input_inline)
-            ? ctx->input_inline : malloc(size);
+        ctx->input_bytes = malloc(size);
         if (!ctx->input_bytes) { enter_fallback(ctx); return -1; }
         ctx->input_size = size; ctx->input_used = 0; ctx->input_kind = kind;
         ctx->input_deadline = kind == 1 ? 0 : monotonic_ms()+5000;
@@ -515,18 +547,16 @@ static int input_step(display_ctx *ctx, void *out, size_t size, int kind, int ti
     }
     if (ctx->input_size != size || ctx->input_kind != kind ||
         (ctx->input_deadline && monotonic_ms() >= ctx->input_deadline)) { enter_fallback(ctx); return -1; }
-    if (timeout_ms != 0) {
-        struct pollfd pfd = { .fd=ctx->data_fd, .events=POLLIN };
-        // input_read has already bounded the caller's timeout.
-        int remaining = ctx->input_deadline ? (int)(ctx->input_deadline - monotonic_ms()) : 5000;
-        int wait = timeout_ms > remaining ? remaining : timeout_ms;
-        int ready = poll(&pfd, 1, wait > 0 ? wait : 0);
-        if (ready < 0) {
-            if (errno == EINTR) return 0;
-            enter_fallback(ctx); return -1;
-        }
-        if (!ready) return 0;
+    struct pollfd pfd = { .fd=ctx->data_fd, .events=POLLIN };
+    // Never extend the frame's absolute deadline, even for timeout=-1.
+    int remaining = ctx->input_deadline ? (int)(ctx->input_deadline - monotonic_ms()) : 5000;
+    int wait = timeout_ms < 0 || timeout_ms > remaining ? remaining : timeout_ms;
+    int ready = poll(&pfd, 1, wait);
+    if (ready < 0) {
+        if (errno == EINTR) return 0;
+        enter_fallback(ctx); return -1;
     }
+    if (!ready) return 0;
     for (int budget = 0; budget < 16 && ctx->input_used < size; ++budget) {
         ssize_t n;
         if (kind == 3) {
@@ -561,20 +591,20 @@ static int input_step(display_ctx *ctx, void *out, size_t size, int kind, int ti
     }
     if (ctx->input_used != size) return 0;
     memcpy(out, ctx->input_bytes, size);
-    clear_input_record(ctx);
+    free(ctx->input_bytes); ctx->input_bytes=NULL;
+    ctx->input_size=ctx->input_used=0; ctx->input_kind=0;
     return 1;
 }
 
 static int input_read(display_ctx *ctx, void *out, size_t size, int kind, int timeout_ms)
 {
     if (ctx->fallback) return 0;
-    if (timeout_ms == 0) return input_step(ctx,out,size,kind,0);
     int64_t deadline=monotonic_ms()+(timeout_ms < 0 ? 5000 : timeout_ms);
     do {
-        int remaining=(int)(deadline-monotonic_ms());
+        int remaining=timeout_ms == 0 ? 0 : (int)(deadline-monotonic_ms());
         if (remaining < 0) remaining=0;
         int rc=input_step(ctx,out,size,kind,remaining);
-        if (rc != 0) return rc;
+        if (rc != 0 || timeout_ms == 0) return rc;
         if (monotonic_ms() >= deadline) {
             if (ctx->input_used) { enter_fallback(ctx); return -1; }
             return 0;

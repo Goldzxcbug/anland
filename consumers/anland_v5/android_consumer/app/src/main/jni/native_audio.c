@@ -13,7 +13,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <poll.h>
 #include <time.h>
@@ -32,7 +31,7 @@
 #define MIC_MAX_FRAMES     1024   /* upper bound on frames per mic read */
 #define MIC_MAX_CHANNELS   2      /* protocol supports mono and stereo */
 #define MIC_RETRY_MS       250
-#define AUDIO_RETRY_MS     100    /* transient fd, format or stop failures only */
+#define PLAY_POLL_MS       100
 #define PLAY_RING_MS       160
 #define PLAY_RING_MIN      (32 * 1024)
 #define PLAY_RING_MAX      (256 * 1024)
@@ -55,7 +54,6 @@ struct audio_bridge {
     pthread_t play_thread;
     pthread_t cap_thread;
     bool play_joinable, cap_joinable;
-    int play_wake, cap_wake;
 
     AAudioStream *play;   /* output: desktop -> speaker */
     /* Actual device-chosen playback format, read back after the stream opens. */
@@ -92,30 +90,6 @@ struct audio_bridge {
 
     uint8_t rx[MAX_DGRAM];
 };
-
-/* Each worker owns a separate wake counter so neither can consume the other's
- * stop or reconnect. Publish state before signalling. A pending wake survives
- * the gap between checking the state and entering poll(). */
-static void wake_worker(int wake_fd)
-{
-    while (eventfd_write(wake_fd, 1) < 0 && errno == EINTR) {}
-}
-
-static short wait_for_audio(int wake_fd, int socket_fd, int timeout_ms)
-{
-    struct pollfd fds[] = {
-        { .fd = wake_fd, .events = POLLIN },
-        { .fd = socket_fd, .events = POLLIN },
-    };
-    if (poll(fds, 2, timeout_ms) <= 0)
-        return 0;
-    if (fds[0].revents & POLLIN) {
-        eventfd_t pending;
-        while (eventfd_read(wake_fd, &pending) < 0 && errno == EINTR) {}
-        return 0;  /* Recheck the socket generation before receiving PCM. */
-    }
-    return fds[1].revents;
-}
 
 static bool refresh_socket(struct audio_bridge *b, uint64_t *generation, int *fd)
 {
@@ -352,7 +326,6 @@ static void play_error_cb(AAudioStream *stream, void *userdata, aaudio_result_t 
     struct audio_bridge *b = userdata;
     if (b) {
         b->play_error = true;
-        wake_worker(b->play_wake);
         LOGE("output stream error: %s", AAudio_convertResultToText(error));
     }
 }
@@ -457,6 +430,7 @@ static bool open_play_stream(struct audio_bridge *b, bool reset_ring)
         return false;
     }
 
+    b->play_error = false;
     b->resend_formats = true;
     LOGI("output stream ready: %d Hz x%d ring=%zu",
          b->play_rate, b->play_channels, b->play_ring_size);
@@ -547,16 +521,23 @@ static void *play_thread_func(void *arg)
     /* Last time real PCM was queued; the idle-stop logic below uses it to let the
      * audio path sleep once the desktop has been silent for a while. */
     uint64_t last_pcm_ms = now_ms();
-    bool keepalive = false;
 
     while (b->running) {
         if (b->play_error)
             open_play_stream(b, false);
 
-        bool keepalive_enabled = b->keepalive_enabled;
-        if (keepalive_enabled && !keepalive)
-            ensure_play_stream_started(b);
-        keepalive = keepalive_enabled;
+        /* Power: with the keepalive callback the output stream never naturally
+         * idles, so once the desktop has been silent for PLAY_IDLE_STOP_MS we stop
+         * it ourselves. The next PCM arrival restarts it in queue_playback_frames()
+         * via ensure_play_stream_started(). requestStop is a no-op unless the stream
+         * is actually running, so this is cheap even when already stopped.
+         * Skipped when the user enabled "audio keep-alive" (keep the stream hot). */
+        if (!b->keepalive_enabled && b->play
+                && now_ms() - last_pcm_ms > PLAY_IDLE_STOP_MS) {
+            aaudio_stream_state_t st = AAudioStream_getState(b->play);
+            if (st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING)
+                AAudioStream_requestStop(b->play);
+        }
 
         if (refresh_socket(b, &generation, &fd)) {
             pthread_mutex_lock(&b->play_lock);
@@ -565,47 +546,31 @@ static void *play_thread_func(void *arg)
             format_sent = false;
         }
 
-        /* Announce the device format on attach and on latency/route changes. */
-        if (fd >= 0 && (atomic_exchange(&b->resend_formats, false) || !format_sent)) {
-            if (!b->play)
-                ensure_play_stream_started(b);
+        if (fd < 0) {
+            usleep(20000);
+            continue;
+        }
+
+        /* Announce the playback format when the socket comes up and whenever
+         * a preset or device change requires an update. */
+        if (atomic_exchange(&b->resend_formats, false) || !format_sent) {
+            ensure_play_stream_started(b);
             format_sent = send_format(fd, AUDIO_ROLE_PLAYBACK, b->play_rate, b->play_channels,
                                       ms_to_frames(b->play_latency_ms, b->play_rate));
         }
 
-        /* The only normal deadline is the end of the warm period. After that,
-         * PCM itself wakes poll and ensure_play_stream_started() restarts output. */
-        int timeout = -1;
-        if (!keepalive && b->play) {
-            uint64_t idle_ms = now_ms() - last_pcm_ms;
-            if (idle_ms < PLAY_IDLE_STOP_MS) {
-                timeout = (int)(PLAY_IDLE_STOP_MS - idle_ms);
-            } else {
-                aaudio_stream_state_t st = AAudioStream_getState(b->play);
-                if ((st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING)
-                        && AAudioStream_requestStop(b->play) != AAUDIO_OK)
-                    timeout = AUDIO_RETRY_MS;
-            }
-        }
-        if (((fd >= 0 && !format_sent) || generation != b->socket_generation)
-                && (timeout < 0 || timeout > AUDIO_RETRY_MS))
-            timeout = AUDIO_RETRY_MS;
-
-        short events = wait_for_audio(b->play_wake, fd, timeout);
-        if (!events)
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int poll_result = poll(&pfd, 1, PLAY_POLL_MS);
+        if (poll_result == 0)
             continue;
-        if (events & (POLLHUP | POLLERR | POLLNVAL)) {
-            /* Stop recording for a dead peer, without detaching a replacement
-             * socket published while we were in poll(). Both workers release
-             * their own duplicates in refresh_socket(). */
-            pthread_mutex_lock(&b->socket_lock);
-            if (generation == b->socket_generation) {
-                close(b->socket_fd);
-                b->socket_fd = -1;
-                b->socket_generation++;
-                wake_worker(b->cap_wake);
-            }
-            pthread_mutex_unlock(&b->socket_lock);
+        if (poll_result < 0)
+            continue;
+        if (pfd.revents & (POLLHUP | POLLERR)) {
+            pthread_mutex_lock(&b->play_lock);
+            play_ring_reset_locked(b);
+            pthread_mutex_unlock(&b->play_lock);
+            close(fd);
+            fd = -1;
             continue;
         }
 
@@ -696,15 +661,12 @@ static void *cap_thread_func(void *arg)
                 stream = NULL;
             }
             retry_at = 0;
-            int timeout = b->mic_enabled && generation != b->socket_generation
-                    ? AUDIO_RETRY_MS : -1;
-            wait_for_audio(b->cap_wake, -1, timeout);
+            usleep(20000);
             continue;
         }
         if (!stream) {
-            uint64_t now = now_ms();
-            if (now < retry_at) {
-                wait_for_audio(b->cap_wake, -1, (int)(retry_at - now));
+            if (now_ms() < retry_at) {
+                usleep(20000);
                 continue;
             }
             /* Java enables capture after permission is granted. Opening earlier
@@ -774,16 +736,6 @@ audio_bridge *audio_create(void)
     audio_bridge *b = calloc(1, sizeof(struct audio_bridge));
     if (!b)
         return NULL;
-    b->play_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    b->cap_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (b->play_wake < 0 || b->cap_wake < 0) {
-        if (b->play_wake >= 0)
-            close(b->play_wake);
-        if (b->cap_wake >= 0)
-            close(b->cap_wake);
-        free(b);
-        return NULL;
-    }
     atomic_init(&b->running, false);
     atomic_init(&b->mic_enabled, false);
     atomic_init(&b->socket_generation, 0);
@@ -803,8 +755,6 @@ void audio_destroy(audio_bridge *b)
     if (!b)
         return;
     audio_stop(b);
-    close(b->play_wake);
-    close(b->cap_wake);
     pthread_mutex_destroy(&b->play_lock);
     pthread_mutex_destroy(&b->socket_lock);
     free(b->play_ring);
@@ -829,17 +779,17 @@ void audio_start(audio_bridge *b)
     b->running = true;
     b->play_joinable = pthread_create(&b->play_thread, NULL, play_thread_func, b) == 0;
     b->cap_joinable = pthread_create(&b->cap_thread, NULL, cap_thread_func, b) == 0;
-    LOGI("audio bridge started (play=%d, capture=%d)", b->play_joinable, b->cap_joinable);
+    LOGI("audio bridge started (play=%p)", (void *)b->play);
 }
 
 void audio_stop(audio_bridge *b)
 {
     if (!b)
         return;
-    bool was_running = atomic_exchange(&b->running, false);
-    audio_set_ctx(b, NULL);   /* wake both workers after publishing the stop */
-    if (!was_running)
+    audio_set_ctx(b, NULL);
+    if (!b->running)
         return;
+    b->running = false;
     if (b->play_joinable)
         pthread_join(b->play_thread, NULL);
     if (b->cap_joinable)
@@ -868,8 +818,6 @@ void audio_set_ctx(audio_bridge *b, display_ctx *ctx)
     b->socket_fd = fd;
     b->socket_generation++;
     pthread_mutex_unlock(&b->socket_lock);
-    wake_worker(b->play_wake);
-    wake_worker(b->cap_wake);
 }
 
 void audio_set_mic_enabled(audio_bridge *b, int enabled)
@@ -877,7 +825,6 @@ void audio_set_mic_enabled(audio_bridge *b, int enabled)
     if (!b)
         return;
     b->mic_enabled = enabled != 0;
-    wake_worker(b->cap_wake);
     LOGI("mic %s", b->mic_enabled ? "enabled" : "disabled");
 }
 
@@ -888,7 +835,6 @@ void audio_set_latency(audio_bridge *b, int speaker_ms, int mic_ms)
     b->play_latency_ms = speaker_ms;
     b->cap_latency_ms = mic_ms;
     b->resend_formats = true;   /* picked up by the playback thread on the live fd */
-    wake_worker(b->play_wake);
     LOGI("latency preset: speaker=%dms mic=%dms", speaker_ms, mic_ms);
 }
 
@@ -897,6 +843,5 @@ void audio_set_keepalive(audio_bridge *b, int enabled)
     if (!b)
         return;
     b->keepalive_enabled = enabled != 0;
-    wake_worker(b->play_wake);
     LOGI("audio keep-alive %s", b->keepalive_enabled ? "enabled" : "disabled");
 }

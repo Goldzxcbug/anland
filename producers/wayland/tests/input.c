@@ -356,6 +356,47 @@ static void check_constraints(display_ctx *ctx,
   WAIT(pointer_x == wl_fixed_from_int(24));
 }
 
+void check_palm_rejection(display_ctx *ctx, const struct test_client *client) {
+  touch = wl_seat_get_touch(client->seat);
+  keyboard = wl_seat_get_keyboard(client->seat);
+  listen_to(touch);
+  listen_to(keyboard);
+  dispatch();
+  const struct InputEvent down = {.type = INPUT_TYPE_TOUCH,
+                                  .touch = {INPUT_ACTION_DOWN, 30, 45, 43}};
+  const struct InputEvent up = {.type = INPUT_TYPE_TOUCH,
+                                .touch = {INPUT_ACTION_UP, 30, 45, 43}};
+  const struct InputEvent frame = {.type = INPUT_TYPE_TOUCH_FRAME};
+  const struct InputEvent near = {.type = INPUT_TYPE_TABLET_FRAME,
+                                  .tablet_frame = {1, TABLET_FLAG_PROXIMITY, 0, 1}};
+  const struct InputEvent events[] = {
+      {.type = INPUT_TYPE_TABLET_TOOL, .tablet_tool = {1, TABLET_TOOL_PEN, 0, 1}},
+      {.type = INPUT_TYPE_TABLET_POSITION, .tablet_position = {1, 45, 33, 0}},
+      down, frame, near, /* Cancel a contact already resting on the screen. */
+      up, frame, down, frame, up, frame,
+      {.type = INPUT_TYPE_TABLET_FRAME, .tablet_frame = {1, 0, 0, 2}},
+      down, frame, up, frame, near,
+      /* Canceling a second tool must leave the first one's guard intact. */
+      {.type = INPUT_TYPE_TABLET_TOOL, .tablet_tool = {2, TABLET_TOOL_ERASER, 0, 1}},
+      {.type = INPUT_TYPE_TABLET_POSITION, .tablet_position = {2, 45, 33, 0}},
+      {.type = INPUT_TYPE_TABLET_FRAME, .tablet_frame = {2, TABLET_FLAG_PROXIMITY, 0, 3}},
+      {.type = INPUT_TYPE_TABLET_FRAME, .tablet_frame = {2, TABLET_FLAG_CANCELED, 0, 4}},
+      down, frame, up, frame,
+      {.type = INPUT_TYPE_KEY, .key = {INPUT_ACTION_DOWN, KEY_A}},
+      {.type = INPUT_TYPE_KEY, .key = {INPUT_ACTION_UP, KEY_A}}};
+  send_inputs(ctx, events, sizeof(events) / sizeof(*events));
+  WAIT(releases == 1); /* All earlier inputs have been processed. */
+  CHECK(downs == 2 && cancels == 1 && ups == 1 && frames == 3);
+  /* No proximity-out this time. A fresh contact must work after timeout. */
+  usleep(1100000);
+  const struct InputEvent tap[] = {down, frame, up, frame};
+  send_inputs(ctx, tap, 4);
+  WAIT(ups == 2 && frames == 5);
+  CHECK(downs == 3 && cancels == 1);
+  wl_keyboard_release(keyboard);
+  wl_touch_release(touch);
+}
+
 void check_input(display_ctx *ctx, const struct test_client *client) {
   struct wl_seat *seat = client->seat;
   touch = wl_seat_get_touch(seat);

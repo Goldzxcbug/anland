@@ -26,6 +26,7 @@ static void usage(FILE *out) {
       "  --fixed-pacing         Disable early submission after input\n"
       "  --legacy-keepalive     Submit static frames even with a new consumer\n"
       "  --touchpad             Use touchscreen as a multi-finger touchpad\n"
+      "  --palm-rejection       Ignore touchscreen input while a pen is near\n"
       "  --mouse-speed PERCENT  Relative motion, 1-1000 (default 100)\n"
       "  --no-audio             Disable Anland PipeWire devices\n"
 #ifdef AW_NESTED_CLIPBOARD
@@ -68,6 +69,7 @@ int main(int argc, char **argv) {
       {"fixed-pacing", no_argument, NULL, 'P'},
       {"legacy-keepalive", no_argument, NULL, 'K'},
       {"touchpad", no_argument, NULL, 't'},
+      {"palm-rejection", no_argument, NULL, 'R'},
       {"mouse-speed", required_argument, NULL, 'm'},
       {"no-audio", no_argument, NULL, 'A'},
 #ifdef AW_NESTED_CLIPBOARD
@@ -87,7 +89,7 @@ int main(int argc, char **argv) {
   host.audio = !disable_audio || !strtol(disable_audio, NULL, 10);
   const char *socket = "wayland-anland", *node = NULL;
   int scale = 100, speed = 100;
-  bool touchpad = false, ime_keys = false, ubwc = false;
+  bool touchpad = false, palm_rejection = false, ime_keys = false, ubwc = false;
   const char *input_method = NULL, *nested_path = NULL;
   for (int opt; (opt = getopt_long(argc, argv, "h", options, NULL)) != -1;) {
     switch (opt) {
@@ -125,6 +127,9 @@ int main(int argc, char **argv) {
       break;
     case 't':
       touchpad = true;
+      break;
+    case 'R':
+      palm_rejection = true;
       break;
     case 'c':
       nested_path = optarg;
@@ -226,6 +231,7 @@ int main(int argc, char **argv) {
   }
 #endif
   host.server->keyboard.ime_enabled = ime_keys;
+  host.server->palm_rejection = palm_rejection;
   server_mouse_speed(host.server, speed);
   server_touchpad(host.server, touchpad);
   server_log("Listening on WAYLAND_DISPLAY=%s, scale %d%%", socket, scale);

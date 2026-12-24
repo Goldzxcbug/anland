@@ -24,6 +24,7 @@ endfunction()
 
 aw_integration(consumer_integration 35)
 aw_integration(frame_events 15 --frame-events)
+aw_integration(palm_rejection 15 --palm-rejection)
 aw_integration(consumer_legacy_idle 35 --legacy-keepalive)
 aw_integration(legacy_consumer_idle 35 --legacy-consumer)
 aw_integration(clipboard_disabled 15 --no-clipboard)

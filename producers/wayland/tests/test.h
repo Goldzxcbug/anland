@@ -44,6 +44,7 @@ void check_text(display_ctx *ctx, const struct test_client *client,
                 bool local_only);
 void check_ime_keys(display_ctx *ctx, const struct test_client *client);
 void check_input(display_ctx *ctx, const struct test_client *client);
+void check_palm_rejection(display_ctx *ctx, const struct test_client *client);
 void check_releases(void);
 int relay_test_client(int fd, const char *socket_name);
 #ifdef AW_COLOR_MANAGEMENT

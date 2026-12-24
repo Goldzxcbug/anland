@@ -172,6 +172,7 @@ struct server {
   struct data_source *selection; /* what a paste gets, or NULL */
   struct wl_list touches;        /* wl_touch resources */
   struct touch_device *touch_device;
+  bool palm_rejection;
   struct wl_list tablet_cursors; /* tools with a cursor in proximity */
   int format_table;
 
@@ -458,6 +459,7 @@ bool keyboard_commit_text(struct server *server, const char *text, size_t size);
 
 /* seat.c, output.c */
 void seat_release_all(struct server *server);
+void seat_cancel_touches(struct server *server);
 /* The picture has another size. */
 void seat_resized(struct server *server);
 

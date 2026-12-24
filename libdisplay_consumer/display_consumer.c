@@ -112,8 +112,14 @@ static int create_shm(display_ctx *ctx)
                       : ctx->capabilities & DISPLAY_CAPABILITY_IDLE_WAIT ? 2 * sizeof(uint32_t)
                       : sizeof(uint32_t);
     ctx->shm_fd = memfd_create("buf_select", MFD_CLOEXEC);
-    if (ctx->shm_fd < 0 || pwrite(ctx->shm_fd, words, size, 0) != (ssize_t)size)
+    if (ctx->shm_fd < 0)
         return -1;
+    if (size == sizeof(uint32_t)) {
+        if (ftruncate(ctx->shm_fd, sizeof(uint32_t)) < 0)
+            return -1;
+    } else if (pwrite(ctx->shm_fd, words, size, 0) != (ssize_t)size) {
+        return -1;
+    }
     void *ptr = mmap(NULL, sizeof(uint32_t), PROT_READ | PROT_WRITE,
                      MAP_SHARED, ctx->shm_fd, 0);
     if (ptr == MAP_FAILED)
@@ -305,8 +311,7 @@ int connect_to_deamon_with_fd_timeout_capabilities(
 
 int connect_to_deamon_with_fd_timeout(display_ctx **out, int ctrl_fd, int timeout_ms)
 {
-    return connect_to_deamon_with_fd_timeout_capabilities(
-        out, ctrl_fd, timeout_ms, DISPLAY_CAPABILITY_IDLE_WAIT);
+    return connect_to_deamon_with_fd_timeout_capabilities(out, ctrl_fd, timeout_ms, 0);
 }
 
 int connect_to_deamon_with_fd(display_ctx **out, int ctrl_fd)
@@ -531,7 +536,9 @@ int select_dmabuf_with_fence(display_ctx *ctx, int idx, int acquire_fd)
     int ready = prepare_channel(ctx);
     if (ready <= 0)
         return ready;
-    if (idx < 0 || idx >= ctx->stored_count || (acquire_fd >= 0 && !ctx->frame_events)) {
+    if (idx < 0 || idx >= ctx->stored_count)
+        return -1;
+    if (acquire_fd >= 0 && !ctx->frame_events) {
         errno = EINVAL;
         return -1;
     }
@@ -600,10 +607,12 @@ int wait_render_done(display_ctx *ctx, int stop_fd, int *fence_fd)
     /* select/wait share one render caller, which keeps these fds open even
      * when other threads shut the channel down. */
     bool idle = ctx->ctrl_fd < 0 || ctx->allow_idle;
+    /* An offer alone does not change how a legacy peer's half-close is handled. */
+    short hangup = ctx->allow_idle || ctx->frame_events ? POLLRDHUP : 0;
     struct pollfd fds[] = {
-        { .fd = ctx->fence_fd, .events = POLLIN | POLLRDHUP },
+        { .fd = ctx->fence_fd, .events = POLLIN | hangup },
         { .fd = stop_fd, .events = POLLIN },
-        { .fd = ctx->ctrl_fd, .events = POLLRDHUP },
+        { .fd = ctx->ctrl_fd, .events = hangup },
         { .fd = idle ? ctx->data_fd : -1, .events = POLLRDHUP },
     };
     /* An extended output or an opted-in primary can hold a target until the
@@ -619,20 +628,33 @@ int wait_render_done(display_ctx *ctx, int stop_fd, int *fence_fd)
 
     clear_buffer_pending(ctx);
     uint8_t byte;
-    int received;
     if (result <= 0 || fds[2].revents || fds[3].revents || !(fds[0].revents & POLLIN)) {
         mark_lost(ctx, ctx->generation);
         return -1;
     }
-    /* Preserve the original permissive receive path for legacy consumers. */
-    int rc = ctx->capabilities & DISPLAY_CAPABILITY_FRAME_EVENTS
-           ? recv_fence_event(ctx->fence_fd, &byte, fence_fd)
-           : recv_fds(ctx->fence_fd, &byte, sizeof(byte), fence_fd, 1, &received);
-    if (rc != 1) {
-        int error = rc ? errno : EPROTO;
-        mark_lost(ctx, ctx->generation);
-        errno = error;
-        return -1;
+    const bool offered = ctx->capabilities & DISPLAY_CAPABILITY_FRAME_EVENTS;
+    bool surplus = false;
+    if (ctx->frame_events) {
+        int rc = recv_fence_event(ctx->fence_fd, &byte, fence_fd);
+        if (rc != 1) {
+            int error = rc ? errno : EPROTO;
+            mark_lost(ctx, ctx->generation);
+            errno = error;
+            return -1;
+        }
+    } else {
+        /* The first completion byte identifies the protocol. Keep the first
+         * fd for legacy replies, but reject a surplus fd on an opt-in. */
+        int fds[2], received;
+        if (recv_fds(ctx->fence_fd, &byte, 1, fds, offered ? 2 : 1, &received) < 0) {
+            mark_lost(ctx, ctx->generation);
+            return -1;
+        }
+        surplus = received > 1;
+        if (surplus)
+            close(fds[1]);
+        if (received)
+            *fence_fd = fds[0];
     }
     if (ctx->state != ACTIVE) {
         if (*fence_fd >= 0)
@@ -640,9 +662,9 @@ int wait_render_done(display_ctx *ctx, int stop_fd, int *fence_fd)
         *fence_fd = -1;
         return -1;
     }
-    bool events = (ctx->capabilities & DISPLAY_CAPABILITY_FRAME_EVENTS) &&
+    bool events = offered &&
                   (byte == DISPLAY_FRAME_EVENTS || byte == DISPLAY_FRAME_EVENTS_IDLE);
-    if (ctx->frame_events && !events) {
+    if ((ctx->frame_events && !events) || (events && surplus)) {
         if (*fence_fd >= 0)
             close(*fence_fd);
         *fence_fd = -1;

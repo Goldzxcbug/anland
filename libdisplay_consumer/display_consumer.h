@@ -12,8 +12,8 @@ int connect_to_deamon_with_fd_timeout(display_ctx **out, int ctrl_fd, int timeou
 int connect_to_deamon_with_fd_timeout_capabilities(display_ctx **out, int ctrl_fd,
                                                     int timeout_ms, uint32_t capabilities);
 int  connect_to_deamon(display_ctx **ctx, const char *socket_path);
-/* Pass 0 to retain the primary display watchdog with any producer.
- * The regular connect functions advertise DISPLAY_CAPABILITY_IDLE_WAIT. */
+/* Only the capability-aware entry points advertise extensions. Passing 0
+ * keeps the original one-word selection and primary display watchdog. */
 int connect_to_deamon_with_capabilities(display_ctx **ctx, const char *socket_path,
                                          uint32_t capabilities);
 /* The caller owns all four returned peer fds. Send them once, then close them. */

@@ -1081,7 +1081,7 @@ static jlong set_transport_active(struct consumer_state *s, bool active)
     return epoch;
 }
 
-static void close_connection(struct consumer_state *s)
+static bool close_connection(struct consumer_state *s)
 {
     interrupt_connection(s);
     stop_event_thread(s);
@@ -1092,6 +1092,7 @@ static void close_connection(struct consumer_state *s)
     pthread_mutex_lock(&s->ctx_lock);
     display_ctx *ctx = s->ctx;
     s->ctx = NULL;
+    bool was_active = s->transport_active;
     s->transport_active = false;
     pthread_mutex_unlock(&s->ctx_lock);
     s->input_hdr_enabled = false;
@@ -1099,6 +1100,7 @@ static void close_connection(struct consumer_state *s)
     pthread_mutex_unlock(&s->input_lock);
     disconnect(ctx);
     cleanup_dmabufs(s);
+    return was_active;
 }
 
 static bool send_secondary_resources(struct consumer_state *parent, jlong epoch,
@@ -1151,9 +1153,14 @@ static int connect_secondary(struct consumer_state *s)
     return sent && s->running ? 0 : -1;
 }
 
-static int do_connect(struct consumer_state *s)
+static void notify_fallback(struct consumer_state *s);
+
+static int do_connect(struct consumer_state *s, bool replace_event_pool)
 {
-    close_connection(s);
+    /* Only a negotiated pool replacement bypasses the usual fallback
+     * callback. Closing the old session clears transport_active on retries. */
+    if (close_connection(s) && replace_event_pool)
+        notify_fallback(s);
     pacing_reset(s);
     /* Snapshot the connection config for this attempt. */
     pthread_mutex_lock(&s->cfg_lock);
@@ -1328,9 +1335,13 @@ static void on_fallback(void *userdata)
     stop_event_thread(s);
     audio_set_ctx(s->audio, NULL);
     topapp_change_tree(s, false);
+    notify_fallback(s);
+}
+
+static void notify_fallback(struct consumer_state *s)
+{
     if (!s->running)
         return;
-
     JNIEnv *env = NULL;
     if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) != JNI_OK)
         return;
@@ -1381,12 +1392,12 @@ static void *render_thread_func(void *arg)
     struct consumer_state *s = arg;
     LOGI("render thread started");
 
-    bool reconnect = true;
+    enum { CONNECTED, RECONNECT, REPLACE_EVENT_POOL } connection = RECONNECT;
     while (s->running) {
-        if (reconnect) {
+        if (connection != CONNECTED) {
             LOGI("reconnecting...");
             TracyCZoneN(zConnect, "do_connect", 1);
-            int rc = do_connect(s);
+            int rc = do_connect(s, connection == REPLACE_EVENT_POOL);
             TracyCZoneEnd(zConnect);
             if (rc == CONNECT_DISPLAY_REJECTED)
                 break;
@@ -1396,7 +1407,7 @@ static void *render_thread_func(void *arg)
                 wait_for_render_fd(s, -1, 500);
                 continue;
             }
-            reconnect = false;
+            connection = CONNECTED;
         }
         if (!s->running)
             break;
@@ -1473,10 +1484,11 @@ static void *render_thread_func(void *arg)
         s->buffer_queued_at_ns[idx] = 0;
 
         TracyCZoneN(zSelect, "select_dmabuf", 1);
-        int sel = select_dmabuf_with_fence(s->ctx, idx, acqfence);
+        int sel = events ? select_dmabuf_with_fence(s->ctx, idx, acqfence)
+                         : select_dmabuf(s->ctx, idx);
         TracyCZoneEnd(zSelect);
         if (sel < 0) {
-            reconnect = true;
+            connection = events ? REPLACE_EVENT_POOL : RECONNECT;
             submit_surface_buffer(s, anb, acqfence, false);
             if (s->direct_parent)
                 break;
@@ -1496,16 +1508,16 @@ static void *render_thread_func(void *arg)
             s->pacing.producer_waits++;
             pacing_add(&s->pacing.producer_wait, completion_ns - wait_start_ns);
         }
-        if (rendered <= 0 || !s->running) {
+        if (rendered < 0 || (events && rendered == 0) || !s->running) {
             if (rfence >= 0 && acqfence >= 0)
                 close(acqfence);
             submit_surface_buffer(s, anb, rfence >= 0 ? rfence : acqfence, false);
             if (s->direct_parent)
                 break;
-            if (!rendered)
+            if (events && !rendered)
                 wait_for_render_fd(s, -1, 16);
             else if (events)
-                reconnect = true; /* May have lost the render fence. Retire this pool. */
+                connection = REPLACE_EVENT_POOL; /* The render fence may be lost. */
             continue;
         }
         if (acqfence >= 0) {
@@ -1513,11 +1525,14 @@ static void *render_thread_func(void *arg)
             s->pacing.acquire_forwarded++;
         }
         int queue_rc = queue_surface_buffer(s, anb, rfence, idx, completion_ns);
+        /* Legacy rotation queues the buffer even while waiting for a producer. */
+        if (rendered == 0)
+            wait_for_render_fd(s, -1, 16);
         /* A successful queue is independent of the next dequeue and fence.
          * It is not a hardware presentation timestamp. */
-        if (display_frame_events_active(s->ctx) &&
-            display_queue_result(s->ctx, queue_rc == 0) < 0)
-            reconnect = true;
+        const bool report_queue = rendered == 1 && display_frame_events_active(s->ctx);
+        if (report_queue && display_queue_result(s->ctx, queue_rc == 0) < 0)
+            connection = REPLACE_EVENT_POOL;
         if (queue_rc != 0) {
             if (s->active_hdr_enabled) {
                 reject_display(s, 2);
@@ -1525,7 +1540,8 @@ static void *render_thread_func(void *arg)
             }
             if (s->direct_parent)
                 break;
-            reconnect = true;
+            if (report_queue)
+                connection = REPLACE_EVENT_POOL;
         }
         TracyCFrameMark;
     }

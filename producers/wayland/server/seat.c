@@ -91,7 +91,7 @@ static void send_contact(struct server *server, const struct finger *finger,
   }
 }
 
-static void cancel_touches(struct server *server) {
+void seat_cancel_touches(struct server *server) {
   struct wl_resource *touch;
   wl_resource_for_each(touch, &server->touches) cancel_stream(touch);
   for (int i = 0; i < MAX_FINGERS; i++) {
@@ -183,7 +183,7 @@ void server_mouse_speed(struct server *server, int percent) {
 void server_touchpad(struct server *server, bool on) {
   if (server->pad.on == on)
     return;
-  cancel_touches(server);
+  seat_cancel_touches(server);
   server->pad.on = on;
   if (on) {
     pointer_motion(server, 0, 0);
@@ -194,7 +194,7 @@ void server_touchpad(struct server *server, bool on) {
 }
 
 void seat_resized(struct server *server) {
-  cancel_touches(server);
+  seat_cancel_touches(server);
   tablet_cancel(server->touch_device->tablet);
   /* The provisional display can be much larger than the attached one. A
    * relative device must not start pinned to the lower right corner. */
@@ -208,7 +208,7 @@ void seat_resized(struct server *server) {
 }
 
 void seat_release_all(struct server *server) {
-  cancel_touches(server);
+  seat_cancel_touches(server);
   tablet_release(server->touch_device->tablet);
   keyboard_release_all(server);
   pointer_release_all(server);
@@ -237,7 +237,8 @@ bool aw_input_event(struct server *server, const anland_device_input_t *ev) {
         ev->touch.action > ANLAND_DEVICE_ACTION_MOVE ||
         !isfinite(ev->touch.x) || !isfinite(ev->touch.y))
       return false;
-    touch_event(server, ev);
+    if (!server->palm_rejection || !tablet_pen_near(server->touch_device->tablet))
+      touch_event(server, ev);
     break;
   case ANLAND_DEVICE_IN_TOUCH_FRAME:
     touch_frame(server);
